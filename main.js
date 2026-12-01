@@ -1065,10 +1065,132 @@ function claudeArgs(settings, providerId, runOptions = {}) {
   return args;
 }
 
+const GEMINI_MODELS = [
+  { value: "", label: "自动", description: "使用 Gemini CLI 当前默认模型" },
+  { value: "pro", label: "Pro" },
+  { value: "flash", label: "Flash" },
+  { value: "flash-lite", label: "Flash-Lite" },
+];
+
+function parseGeminiEvent(event) {
+  const actions = [];
+  if (!event || typeof event !== "object") return actions;
+  switch (event.type) {
+    case "init":
+      if (typeof event.model === "string" && event.model) actions.push({ kind: "model", value: event.model });
+      if (typeof event.session_id === "string" && event.session_id) actions.push({ kind: "session", id: event.session_id });
+      break;
+    case "message":
+      // Gemini echoes the entire user prompt before sending raw assistant chunks.
+      if (event.role === "assistant" && typeof event.content === "string" && event.content) {
+        actions.push({ kind: "assistantDelta", text: event.content });
+      }
+      break;
+    case "tool_use":
+      actions.push({ kind: "status", text: `Gemini 正在使用 ${event.tool_name || "工具"}…` });
+      break;
+    case "error":
+      actions.push({ kind: event.severity === "warning" ? "status" : "error", text: event.message || "Gemini 返回错误" });
+      break;
+    case "result":
+      if (event.stats) {
+        actions.push({ kind: "usage", value: {
+          ...tokenUsage(event.stats),
+          cachedInputTokens: Number(event.stats.cached || 0),
+        } });
+      }
+      if (event.status === "error") {
+        actions.push({ kind: "error", text: (event.error && event.error.message) || "Gemini 运行失败" });
+      }
+      break;
+  }
+  return actions;
+}
+
+// In headless mode Gemini can automatically exit plan mode into YOLO. Keep
+// provider tool access at the permission level selected in the sidebar.
+let geminiPolicyDir = "";
+function geminiPolicyArgs(allowEdits, vaultPath) {
+  const systemRoot = process.platform === "win32" ? "C:\\ProgramData\\gemini-cli"
+    : process.platform === "darwin" ? "/Library/Application Support/GeminiCli" : "/etc/gemini-cli";
+  const systemSettings = process.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH || path.join(systemRoot, "settings.json");
+  const userDir = path.join(process.env.GEMINI_CLI_HOME || os.homedir(), ".gemini");
+  const settingsFiles = [systemSettings,
+    process.env.GEMINI_CLI_SYSTEM_DEFAULTS_PATH || path.join(path.dirname(systemSettings), "system-defaults.json"),
+    path.join(userDir, "settings.json"), path.join(vaultPath, ".gemini", "settings.json")];
+  // Both CLI path flags replace their corresponding settings array. Pick an
+  // unused tier and leave the CLI to interpret and validate its own paths.
+  const usedTiers = new Set();
+  for (const file of settingsFiles) {
+    if (!fs.existsSync(file)) continue;
+    const settings = fs.readFileSync(file, "utf8").replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g,
+      (token) => token.startsWith("/") ? " " : token);
+    let parsed;
+    try {
+      parsed = JSON.parse(settings.replace(/^\uFEFF/, ""));
+    } catch {
+      throw new Error(`Gemini CLI 设置文件格式无效：${file}`);
+    }
+    for (const key of ["policyPaths", "adminPolicyPaths"]) {
+      if (Array.isArray(parsed?.[key]) && parsed[key].length) usedTiers.add(key);
+    }
+  }
+  const useAdminFlag = usedTiers.has("policyPaths");
+  if (useAdminFlag) {
+    const systemPolicies = path.join(systemRoot, "policies");
+    const managed = fs.existsSync(systemPolicies) && fs.readdirSync(systemPolicies).some((file) => file.endsWith(".toml"));
+    if (usedTiers.has("adminPolicyPaths") || managed) {
+      throw new Error("Gemini CLI 的自定义用户策略和管理策略已同时启用，无法叠加侧边栏权限限制");
+    }
+  }
+  if (!geminiPolicyDir || !fs.existsSync(geminiPolicyDir)) {
+    geminiPolicyDir = fs.mkdtempSync(path.join(os.tmpdir(), "obsidian-gemini-"));
+  }
+  const policyFile = path.join(geminiPolicyDir, allowEdits ? "workspace-edit.toml" : "read-only.toml");
+  const denied = ["enter_plan_mode", "exit_plan_mode"];
+  if (!allowEdits) denied.push("write_file", "replace", "run_shell_command", "save_memory", "invoke_agent", "activate_skill",
+    "mcp_*", "write_todos", "tracker_create_task", "tracker_update_task", "tracker_add_dependency");
+  const policy = `[[rule]]\ntoolName = ${JSON.stringify(denied)}\ndecision = "deny"\npriority = 999\n`;
+  // The CLI splits policy paths at commas. Never send a silently truncated path.
+  if (policyFile.includes(",")) throw new Error("Gemini CLI 的临时目录路径不能含有逗号");
+  if (!fs.existsSync(policyFile)) fs.writeFileSync(policyFile, policy, { mode: 0o600, flag: "wx" });
+  const args = [useAdminFlag ? "--admin-policy" : "--policy", policyFile];
+  const userPolicies = path.join(userDir, "policies");
+  if (!useAdminFlag && fs.existsSync(userPolicies)) {
+    if (userPolicies.includes(",")) throw new Error("Gemini CLI 的用户策略目录路径不能含有逗号");
+    args.push("--policy", userPolicies);
+  }
+  return args;
+}
+
+function cleanupGeminiPolicy() {
+  if (!geminiPolicyDir) return;
+  for (const file of ["read-only.toml", "workspace-edit.toml"]) {
+    fs.rmSync(path.join(geminiPolicyDir, file), { force: true });
+  }
+  if (fs.existsSync(geminiPolicyDir)) fs.rmdirSync(geminiPolicyDir);
+  geminiPolicyDir = "";
+}
+
+function geminiArgs(settings, runOptions = {}, vaultPath = process.cwd()) {
+  // stdin is piped, so Gemini enters headless mode without a positional prompt.
+  const args = ["--output-format", "stream-json", "--approval-mode", settings.allowEdits ? "auto_edit" : "plan",
+    ...geminiPolicyArgs(settings.allowEdits, vaultPath)];
+  const model = typeof runOptions.model === "string" ? runOptions.model : settings.models.gemini;
+  if (model) args.push("--model", model);
+  const sessionId = Object.prototype.hasOwnProperty.call(runOptions, "sessionId")
+    ? runOptions.sessionId : settings.sessions.gemini;
+  if (sessionId) args.push("--resume", sessionId);
+  return args;
+}
+
 function createProviderRegistry(settings, vaultPath) {
   const home = os.homedir();
   const codexCandidates = ["/Applications/ChatGPT.app/Contents/Resources/codex"];
   const reclaudeCandidates = [path.join(home, ".local", "bin", "reclaude")];
+  const geminiCandidates = process.platform === "win32"
+    ? [path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "npm", "gemini.cmd")]
+    : [path.join(home, ".local", "bin", "gemini"), "/opt/homebrew/bin/gemini", "/usr/local/bin/gemini"];
   const claudeCandidates = [
     path.join(home, ".local", "bin", "claude"),
     "/opt/homebrew/bin/claude",
@@ -1157,6 +1279,23 @@ function createProviderRegistry(settings, vaultPath) {
       parseEvent: (event) => parseClaudeEvent(event, "Claude"),
       emptyText: "Claude Code 已就绪",
       emptyDescription: "直接使用本机 Claude Code 登录，与 ReClaude 会话彼此隔离。",
+    },
+    {
+      id: "gemini",
+      label: "Gemini CLI",
+      shortLabel: "Gemini",
+      icon: "sparkles",
+      accent: "gemini",
+      supportsThreadModelSwitch: true,
+      supportsAutomaticModelResetInThread: true,
+      models: settings.models.gemini && !GEMINI_MODELS.some((model) => model.value === settings.models.gemini)
+        ? [...GEMINI_MODELS, { value: settings.models.gemini, label: settings.models.gemini }] : GEMINI_MODELS,
+      available: configuredAvailable(settings.geminiPath, geminiCandidates, "gemini"),
+      command: () => configuredOrFallback(settings.geminiPath, geminiCandidates, "gemini"),
+      buildArgs: (_imagePaths, runOptions) => geminiArgs(settings, runOptions, vaultPath),
+      parseEvent: parseGeminiEvent,
+      emptyText: "Gemini 已就绪",
+      emptyDescription: "使用本机 Gemini CLI 账号，讨论当前笔记与附件。",
     },
   ];
 }
@@ -1716,8 +1855,10 @@ const FUSION_ICON_SVG =
   '<path d="M10 24c20 0 24 26 48 26M10 76c20 0 24-26 48-26"/>' +
   "</g>";
 const VIEW_TYPE = "codex-chat-view";
-const PROVIDER_IDS = ["codex", "reclaude", "claude"];
+const PROVIDER_IDS = ["codex", "reclaude", "claude", "gemini"];
 const CONVERSATION_SYNC_SCHEMA_VERSION = 1;
+// Older readers map unknown providers to Codex. They must skip Gemini archives.
+const GEMINI_SYNC_SCHEMA_VERSION = 2;
 const DEFAULT_CONVERSATION_SYNC_FOLDER = "AI Workspace/Conversations";
 const SYNC_DATA_START = "<!-- AI_WORKSPACE_DATA_START -->";
 const SYNC_DATA_END = "<!-- AI_WORKSPACE_DATA_END -->";
@@ -1733,16 +1874,17 @@ const DEFAULT_SETTINGS = {
   codexPath: "",
   reclaudePath: "",
   claudePath: "",
-  models: { codex: "", reclaude: "sonnet", claude: "sonnet" },
-  efforts: { codex: "", reclaude: "", claude: "" },
+  geminiPath: "",
+  models: { codex: "", reclaude: "sonnet", claude: "sonnet", gemini: "" },
+  efforts: { codex: "", reclaude: "", claude: "", gemini: "" },
   codexFastMode: false,
   maxContextChars: 60000,
   includeCurrentNote: true,
   allowEdits: false,
-  sessions: { codex: null, reclaude: null, claude: null },
-  histories: { codex: [], reclaude: [], claude: [] },
-  conversations: { codex: [], reclaude: [], claude: [] },
-  activeConversationIds: { codex: null, reclaude: null, claude: null },
+  sessions: { codex: null, reclaude: null, claude: null, gemini: null },
+  histories: { codex: [], reclaude: [], claude: [], gemini: [] },
+  conversations: { codex: [], reclaude: [], claude: [], gemini: [] },
+  activeConversationIds: { codex: null, reclaude: null, claude: null, gemini: null },
   syncConversations: true,
   conversationSyncFolder: DEFAULT_CONVERSATION_SYNC_FOLDER,
   fusionState: {},
@@ -1839,7 +1981,7 @@ function createConversationSyncDocument(conversationValue) {
     : [];
   return {
     kind: "ai-workspace-conversation",
-    schemaVersion: CONVERSATION_SYNC_SCHEMA_VERSION,
+    schemaVersion: providerId === "gemini" ? GEMINI_SYNC_SCHEMA_VERSION : CONVERSATION_SYNC_SCHEMA_VERSION,
     conversation: {
       id,
       providerId,
@@ -1865,7 +2007,7 @@ function serializeConversationSyncDocument(conversation) {
   const title = value.title.replace(/[\r\n]+/g, " ").trim() || "新对话";
   return [
     "---",
-    `ai_workspace_sync: ${CONVERSATION_SYNC_SCHEMA_VERSION}`,
+    `ai_workspace_sync: ${document.schemaVersion}`,
     `provider: ${JSON.stringify(value.providerId)}`,
     `conversation_id: ${JSON.stringify(value.id)}`,
     `updated_at: ${value.updatedAt}`,
@@ -1900,11 +2042,12 @@ function parseConversationSyncDocument(textValue) {
   if (
     !parsed ||
     parsed.kind !== "ai-workspace-conversation" ||
-    parsed.schemaVersion !== CONVERSATION_SYNC_SCHEMA_VERSION ||
+    ![CONVERSATION_SYNC_SCHEMA_VERSION, GEMINI_SYNC_SCHEMA_VERSION].includes(parsed.schemaVersion) ||
     !parsed.conversation
   ) {
     throw new Error("不支持的 AI Workspace 会话同步版本");
   }
+  if (!PROVIDER_IDS.includes(parsed.conversation.providerId)) throw new Error("无法识别同步会话的 AI 工具");
   return createConversationSyncDocument(parsed.conversation);
 }
 
@@ -2354,9 +2497,12 @@ function normalizeSettings(loaded) {
   };
 }
 
-function agentSpawnEnv(base = process.env) {
+function agentSpawnEnv(providerId = "", base = process.env) {
   const env = { ...base, NO_COLOR: "1" };
   if (process.platform !== "win32") return env;
+  // On Windows SIGTERM only reaches the spawned process. Run Gemini's headless
+  // worker directly so Stop also cancels the outstanding model request.
+  if (providerId === "gemini") env.GEMINI_CLI_NO_RELAUNCH = "1";
   // Codex's Windows sandbox adds %TEMP% to the writable roots. When TEMP points
   // into %SystemRoot% (e.g. C:\Windows\TEMP), granting that ACL needs
   // Administrator rights and every workspace-write command fails with
@@ -2370,6 +2516,16 @@ function agentSpawnEnv(base = process.env) {
     if (!current || current.startsWith(systemRoot)) env[key] = userTemp;
   }
   return env;
+}
+
+function cliFailureReason(providerId, code, detail) {
+  if (providerId === "gemini" && code === 41) {
+    return "Gemini CLI 身份验证失败。请在终端运行 gemini 完成登录，再回到侧边栏重试。";
+  }
+  if (providerId === "gemini" && code === 55) {
+    return "Gemini CLI 需要确认工作区信任。请在当前笔记库目录运行 gemini 并查看提示。";
+  }
+  return shortError(detail || `退出码 ${code}`);
 }
 
 function shortError(value) {
@@ -3683,6 +3839,9 @@ class AgentWorkspaceView extends ItemView {
   renderSpeedControls() {
     if (!this.effortSelect || !this.fastButton) return;
     const providerId = this.activeProviderId;
+    this.effortSelect.hidden = providerId === "gemini";
+    this.fastButton.hidden = providerId !== "codex";
+    if (providerId === "gemini") return;
     const current = (this.plugin.settings.efforts && this.plugin.settings.efforts[providerId]) || "";
     let options = CLAUDE_EFFORTS;
     let fastTier = null;
@@ -3707,9 +3866,7 @@ class AgentWorkspaceView extends ItemView {
     this.effortSelect.value = this.plugin.settings.efforts[providerId] || "";
     this.effortSelect.setAttr("title", "思考深度：越低越快，越高越深入；下一条消息生效");
 
-    const fastAvailable = providerId === "codex";
-    this.fastButton.hidden = !fastAvailable;
-    if (fastAvailable) {
+    if (providerId === "codex") {
       const enabled = Boolean(this.plugin.settings.codexFastMode);
       this.fastButton.empty();
       setIcon(this.fastButton.createSpan(), "zap");
@@ -3723,7 +3880,7 @@ class AgentWorkspaceView extends ItemView {
 
   async changeEffort(value) {
     const providerId = this.activeProviderId;
-    if (!this.plugin.settings.efforts) this.plugin.settings.efforts = { codex: "", reclaude: "", claude: "" };
+    if (!this.plugin.settings.efforts) this.plugin.settings.efforts = {};
     this.plugin.settings.efforts[providerId] = typeof value === "string" ? value : "";
     const label = this.effortSelect.selectedOptions[0] ? this.effortSelect.selectedOptions[0].text : "默认";
     await this.plugin.persist();
@@ -4499,16 +4656,18 @@ class AgentWorkspaceView extends ItemView {
   startCliRun(run, provider, prompt, imagePaths) {
     if (this.run !== run) return;
     run.backend = "exec";
+    run.provider = provider;
     let child;
     try {
+      const env = agentSpawnEnv(provider.id);
       const invocation = prepareSpawnInvocation(
         provider.command(),
         provider.buildArgs(imagePaths, run.cliOptions || {}),
-        { env: agentSpawnEnv() },
+        { env },
       );
       child = spawn(invocation.command, invocation.args, {
         cwd: this.plugin.vaultPath,
-        env: agentSpawnEnv(),
+        env,
         shell: false,
         stdio: ["pipe", "pipe", "pipe"],
       });
@@ -4520,11 +4679,18 @@ class AgentWorkspaceView extends ItemView {
 
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => this.consumeStdout(chunk));
-    child.stderr.on("data", (chunk) => {
-      this.stderrBuffer = (this.stderrBuffer + chunk).slice(-12000);
+    child.stdout.on("data", (chunk) => {
+      if (this.child === child) this.consumeStdout(chunk);
     });
-    child.on("error", (error) => this.finishWithError(error));
+    child.stderr.on("data", (chunk) => {
+      if (this.child === child) this.stderrBuffer = (this.stderrBuffer + chunk).slice(-12000);
+    });
+    child.on("error", (error) => {
+      if (this.child === child) this.finishWithError(error);
+    });
+    child.stdin.on("error", (error) => {
+      if (this.child === child) this.stderrBuffer = (this.stderrBuffer + "\n" + shortError(error)).slice(-12000);
+    });
     child.on("close", (code, signal) => void this.finishRun(child, code, signal));
     child.stdin.end(prompt);
   }
@@ -4675,7 +4841,7 @@ class AgentWorkspaceView extends ItemView {
       return;
     }
     if (action.kind === "agentMessageDelta") {
-      const message = this.ensureCodexAssistantMessage(run, action.itemId, action.turnId);
+      const message = this.ensureStreamingAssistantMessage(run, action.itemId, action.turnId);
       message.content += action.delta;
       if (action.delta) this.receivedAssistant = true;
       this.updateMessageRow(message, true);
@@ -4769,7 +4935,7 @@ class AgentWorkspaceView extends ItemView {
       return;
     }
     if (item.type === "agentMessage") {
-      const message = this.ensureCodexAssistantMessage(run, item.id, turnId);
+      const message = this.ensureStreamingAssistantMessage(run, item.id, turnId);
       if (completed) {
         message.content = typeof item.text === "string" ? item.text : message.content;
         message.status = "completed";
@@ -4782,8 +4948,8 @@ class AgentWorkspaceView extends ItemView {
     if (!completed) this.statusEl.setText(this.codexItemStatus(item));
   }
 
-  ensureCodexAssistantMessage(run, itemId, turnId) {
-    const normalizedItemId = typeof itemId === "string" && itemId ? itemId : `pending-${run.assistantIndexes.length}`;
+  ensureStreamingAssistantMessage(run, itemId, turnId) {
+    const normalizedItemId = itemId || (run.backend === "exec" ? "cli-reply" : `pending-${run.assistantIndexes.length}`);
     const existingMessageId = run.assistantMessageIds.get(normalizedItemId);
     if (existingMessageId) {
       const existing = this.messages.find((message) => message.id === existingMessageId);
@@ -4797,7 +4963,7 @@ class AgentWorkspaceView extends ItemView {
       role: "assistant",
       content: "",
       notePath: this.plugin.getEditorContext(false).notePath || "",
-      providerId: "codex",
+      providerId: run.providerId,
       model: this.runModel(run),
       status: "running",
       meta: {},
@@ -4916,7 +5082,7 @@ class AgentWorkspaceView extends ItemView {
     } catch {
       return;
     }
-    const provider = this.plugin.getProvider(this.run.providerId);
+    const provider = this.run.provider || this.plugin.getProvider(this.run.providerId);
     if (!provider) return;
     for (const action of provider.parseEvent(event)) {
       if (action.kind === "session") {
@@ -4925,13 +5091,19 @@ class AgentWorkspaceView extends ItemView {
         this.applyRunActualModel(this.run, action.value);
       } else if (action.kind === "status") {
         this.statusEl.setText(action.text);
+      } else if (action.kind === "assistantDelta") {
+        const message = this.ensureStreamingAssistantMessage(this.run);
+        message.content += action.text;
+        this.receivedAssistant = true;
+        this.updateMessageRow(message, true);
       } else if (action.kind === "assistant") {
         if (action.fallback && this.receivedAssistant) continue;
         this.recordAssistant(action.text);
       } else if (action.kind === "usage") {
         this.run.stats = { ...this.run.stats, ...cleanMeta(action.value) };
       } else if (action.kind === "error") {
-        this.stderrBuffer = `${this.stderrBuffer}\n${action.text}`;
+        this.run.cliError = action.text;
+        this.stderrBuffer = `${this.stderrBuffer}\n${action.text}`.slice(-12000);
       }
     }
   }
@@ -5049,19 +5221,24 @@ class AgentWorkspaceView extends ItemView {
     if (this.stdoutBuffer.trim()) this.consumeLine(this.stdoutBuffer.trim());
     this.child = null;
     this.setRunning(false, "");
+    const failed = code !== 0 || Boolean(run?.cliError);
     if (run && run.assistantIndexes.length) {
       const lastIndex = run.assistantIndexes[run.assistantIndexes.length - 1];
+      if (this.messages[lastIndex].status === "running") {
+        this.messages[lastIndex].status = signal ? "interrupted" : failed ? "failed" : "completed";
+      }
       this.messages[lastIndex].meta = {
         ...run.stats,
         durationMs: Date.now() - run.startedAt,
       };
     }
     if (signal) {
-      this.addSystemMessage("已停止本次回答。");
-    } else if (code !== 0 && !this.receivedAssistant) {
-      this.addSystemMessage(`${this.provider().shortLabel} 运行失败：${shortError(this.stderrBuffer || `退出码 ${code}`)}`);
+      this.addSystemMessage("已停止本次回答。", false);
+    } else if (failed) {
+      const reason = cliFailureReason(run?.providerId, code, run?.cliError || this.stderrBuffer);
+      this.addSystemMessage(`${this.provider().shortLabel} 运行失败：${reason}`, false);
     } else if (!this.receivedAssistant) {
-      this.addSystemMessage(`${this.provider().shortLabel} 没有返回文字，请检查路径、登录和 ReClaude 状态。`);
+      this.addSystemMessage(`${this.provider().shortLabel} 没有返回文字，请检查命令行工具的登录状态和所选模型。`, false);
     }
     if (run) {
       run.running = false;
@@ -5149,9 +5326,16 @@ class AgentWorkspaceView extends ItemView {
     if (run) {
       run.running = false;
       this.cleanupRunSubscriptions(run);
+      for (const index of run.assistantIndexes) {
+        const message = this.messages[index];
+        if (message.status !== "running") continue;
+        message.status = "interrupted";
+        if (!this.isClosed) this.updateMessageRow(message);
+      }
     }
     this.run = null;
-    if (showMessage) this.addSystemMessage("已停止本次回答。");
+    if (showMessage) this.addSystemMessage("已停止本次回答。", false);
+    if (run) await this.plugin.saveConversation(run.providerId, this.messages);
   }
 
   reloadSynchronizedConversation() {
@@ -5226,7 +5410,7 @@ class AgentWorkspaceSettingTab extends PluginSettingTab {
     containerEl.empty();
     containerEl.createEl("p", {
       cls: "setting-item-description",
-      text: "本插件只调用你本机已经登录的 Codex、ReClaude 或 Claude Code，不保存 API key。",
+      text: "AI Workspace 使用本机 Codex、ReClaude、Claude Code 或 Gemini CLI 的登录状态。",
     });
 
     new Setting(containerEl)
@@ -5286,6 +5470,19 @@ class AgentWorkspaceSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName("Gemini CLI 可执行文件")
+      .setDesc("默认自动查找已安装的 Gemini CLI。若已在终端登录，侧边栏仍未列出它，请填写可执行文件的完整路径。")
+      .addText((text) =>
+        text.setPlaceholder("/path/to/gemini").setValue(this.plugin.settings.geminiPath).onChange(async (value) => {
+          this.plugin.settings.geminiPath = value.trim();
+          await this.plugin.persist();
+          for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
+            if (leaf.view instanceof AgentWorkspaceView) leaf.view.populateProviderSelect();
+          }
+        }),
+      );
+
+    new Setting(containerEl)
       .setName("默认附加当前笔记")
       .setDesc("选中文字优先；没有选区时附加整篇笔记，也能读取未保存内容。")
       .addToggle((toggle) =>
@@ -5333,7 +5530,7 @@ class AgentWorkspaceSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("允许修改笔记")
-      .setDesc("默认关闭。开启后 Codex 使用 workspace-write，Claude 使用 acceptEdits；下一条消息生效。")
+      .setDesc("默认只读。开启后，Codex、Claude 和 Gemini 可从下一条消息起编辑笔记。知识融合仍需预览确认。")
       .addToggle((toggle) =>
         toggle.setValue(this.plugin.settings.allowEdits).onChange(async (value) => {
           this.plugin.settings.allowEdits = value;
@@ -5546,6 +5743,7 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
     if (this.syncReloadTimer) window.clearTimeout(this.syncReloadTimer);
     if (this.persistQueue) await this.persistQueue;
     if (this.codexAppServer) await this.codexAppServer.stop();
+    cleanupGeminiPolicy();
   }
 
   persist() {
@@ -5598,7 +5796,7 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
       return { files: 0, conversations: 0, conflicts: 0, errors: [] };
     }
     this.isLoadingConversationSync = true;
-    const incoming = { codex: [], reclaude: [], claude: [] };
+    const incoming = Object.fromEntries(PROVIDER_IDS.map((providerId) => [providerId, []]));
     const errors = [];
     let fileCount = 0;
     let conflictCount = 0;
@@ -5928,13 +6126,13 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
         ? { compatibleHistory: cleanHistory(historyBeforeSend, providerId) }
         : {};
     }
-    if (!["reclaude", "claude"].includes(providerId)) return {};
+    if (!["reclaude", "claude", "gemini"].includes(providerId)) return {};
     if (!conversation) return { sessionId: this.settings.sessions[providerId] || null };
     const ownSessionId = conversation.providerThreadId || conversation.sessionId || null;
     if (conversation.parentConversationId && conversation.branchKind === "pending") {
       const parent = this.getConversations(providerId).find((item) => item.id === conversation.parentConversationId);
       const parentSessionId = parent && (parent.providerThreadId || parent.sessionId);
-      if (parentSessionId && isCompleteConversationBranch(conversation, parent)) {
+      if (providerId !== "gemini" && parentSessionId && isCompleteConversationBranch(conversation, parent)) {
         return { sessionId: parentSessionId, forkSession: true };
       }
       conversation.branchKind = "compatible";
@@ -5943,7 +6141,7 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
       this.syncActiveConversationState(providerId);
       return { sessionId: null, compatibleHistory: cleanHistory(historyBeforeSend, providerId) };
     }
-    if (conversation.branchKind === "compatible" && !ownSessionId) {
+    if (!ownSessionId && (conversation.branchKind === "compatible" || (providerId === "gemini" && historyBeforeSend.length))) {
       return { sessionId: null, compatibleHistory: cleanHistory(historyBeforeSend, providerId) };
     }
     return { sessionId: ownSessionId };
@@ -6366,6 +6564,10 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
   buildFusionInvocation(providerId, model) {
     const provider = this.getProvider(providerId);
     if (!provider || !provider.available) throw new Error("所选 AI 工具不可用，请检查插件设置中的路径");
+    if (providerId === "gemini") {
+      const args = geminiArgs({ ...this.settings, allowEdits: false }, { model, sessionId: null }, this.vaultPath);
+      return { provider, command: provider.command(), args };
+    }
     const effort = (this.settings.efforts && this.settings.efforts[providerId]) || "";
     if (providerId === "codex") {
       const args = ["exec", "--json", "--color", "never", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "-C", this.vaultPath];
@@ -6383,10 +6585,11 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
   runFusionProvider(providerId, model, prompt, markers, onStatus) {
     return new Promise((resolve, reject) => {
       const { provider, command, args } = this.buildFusionInvocation(providerId, model);
-      const invocation = prepareSpawnInvocation(command, args, { env: agentSpawnEnv() });
+      const env = agentSpawnEnv(providerId);
+      const invocation = prepareSpawnInvocation(command, args, { env });
       const child = spawn(invocation.command, invocation.args, {
         cwd: this.vaultPath,
-        env: agentSpawnEnv(),
+        env,
         shell: false,
         stdio: ["pipe", "pipe", "pipe"],
       });
@@ -6397,6 +6600,7 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
         this.cancelFusionRun();
       }, FUSION_TIMEOUT_MS);
       const texts = [];
+      let streamedText = "";
       let sawError = false;
       let stdoutBuffer = "";
       let stderrBuffer = "";
@@ -6409,7 +6613,8 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
           return;
         }
         for (const action of provider.parseEvent(event)) {
-          if (action.kind === "assistant" && action.text) texts.push({ text: action.text, fallback: Boolean(action.fallback) });
+          if (action.kind === "assistantDelta") streamedText += action.text;
+          else if (action.kind === "assistant" && action.text) texts.push({ text: action.text, fallback: Boolean(action.fallback) });
           else if (action.kind === "status" && typeof onStatus === "function") onStatus(action.text);
           else if (action.kind === "error") {
             sawError = true;
@@ -6447,6 +6652,13 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
         if (run.cancelled || signal) {
           reject(new Error("已取消"));
           return;
+        }
+        if (providerId === "gemini") {
+          if (code !== 0 || sawError) {
+            reject(new Error(`${provider.shortLabel} 运行失败：${cliFailureReason(providerId, code, stderrBuffer.trim())}`));
+            return;
+          }
+          if (streamedText) texts.push({ text: streamedText, fallback: false });
         }
         // Prefer a single text that holds both markers; otherwise join the streamed
         // (non-fallback) texts, since Claude may split the body around a tool call.

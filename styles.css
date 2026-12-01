@@ -181,6 +181,11 @@
   height: 13px;
 }
 
+.codex-chat-effort-select[hidden],
+.codex-chat-fast-toggle[hidden] {
+  display: none;
+}
+
 .codex-chat-fast-toggle.is-on {
   border-color: var(--color-orange);
   background: color-mix(in srgb, var(--color-orange) 18%, var(--background-primary));
@@ -289,6 +294,10 @@
 
 .codex-chat-empty-icon.is-claude {
   color: var(--ai-claude);
+}
+
+.codex-chat-empty-icon.is-gemini {
+  color: var(--color-blue);
 }
 
 .codex-chat-empty-title {

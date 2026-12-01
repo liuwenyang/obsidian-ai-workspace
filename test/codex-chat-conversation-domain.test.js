@@ -28,6 +28,19 @@ assert.ok(legacy.messages.every((message) => typeof message.id === "string" && m
 assert.ok(legacy.messages.every((message) => message.status === "completed"));
 assert.ok(legacy.messages.every((message) => message.kind === "message"));
 
+const gemini = createConversation("gemini", {
+  id: "gemini-chat",
+  sessionId: "gemini-session",
+  messages: [{ id: "g1", role: "user", content: "First turn" }],
+});
+assert.strictEqual(gemini.providerId, "gemini");
+assert.strictEqual(gemini.messages[0].providerId, "gemini");
+assert.strictEqual(gemini.providerThreadId, "gemini-session");
+const geminiBranch = forkConversation(gemini, "gemini", "g1", "through");
+assert.strictEqual(geminiBranch.providerId, "gemini");
+assert.strictEqual(geminiBranch.providerThreadId, null);
+assert.strictEqual(geminiBranch.parentConversationId, gemini.id);
+
 const mixedModelHistory = cleanHistory([
   { role: "user", content: "先规划", providerId: "codex", model: "gpt-5.4" },
   { role: "assistant", content: "规划结果", providerId: "codex", model: "gpt-5.4" },

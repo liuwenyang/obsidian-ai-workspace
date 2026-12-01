@@ -1,13 +1,14 @@
 # AI Workspace for Codex and Claude
 
-AI Workspace is a desktop-only Obsidian plugin for working with locally authenticated Codex, Claude Code, and ReClaude CLIs through a native conversation interface.
+AI Workspace is a desktop-only Obsidian plugin for working with locally authenticated Codex, Claude Code, ReClaude, and Gemini CLIs through a native conversation interface.
 
-This is an independent community project. It is not affiliated with or endorsed by Obsidian, OpenAI, or Anthropic.
+This is an independent community project. It is not affiliated with or endorsed by Obsidian, OpenAI, Anthropic, or Google.
 
 ## Features
 
 - Codex `app-server` streaming with a safe `codex exec` fallback
 - Claude Code and ReClaude CLI adapters
+- Gemini CLI streaming, local session resume, and independent branches rebuilt from visible conversation history
 - Per-turn model switching without creating a new local conversation
 - Image selection, paste, drag-and-drop, and Vault-relative attachments
 - Editable prompts implemented as traceable conversation branches
@@ -24,8 +25,17 @@ This is an independent community project. It is not affiliated with or endorsed 
   - [Codex CLI](https://github.com/openai/codex)
   - [Claude Code](https://docs.anthropic.com/en/docs/claude-code)
   - ReClaude
+  - [Gemini CLI](https://github.com/google-gemini/gemini-cli) (tested with 0.71.1)
 
 The plugin is desktop-only because it starts local subprocesses through Node.js APIs.
+
+### Using Gemini
+
+1. Install the CLI with `npm install -g @google/gemini-cli`. Open a terminal in your vault folder and run `gemini` to sign in and review the CLI's workspace trust prompt.
+2. Open AI Workspace and select **Gemini CLI** in the provider menu. If the command is outside Obsidian's search path, set **Gemini CLI 可执行文件** to its full path in the plugin settings.
+3. Choose a model or keep the CLI default. Use the paperclip to choose whether to include the current note, then send your message.
+
+Gemini applies the sidebar's permission rules alongside its own tool policies. CLI 0.71.1 replaces the configured paths when a policy flag is supplied. If a managed installation already uses both user and admin policy paths, the sidebar reports the conflict before starting a request.
 
 ## Installation
 
@@ -44,7 +54,7 @@ After the plugin is accepted, install it from **Settings → Community plugins �
 
 ### Data sent to providers
 
-When you start a turn, the selected provider CLI may send your prompt, selected note context, attached images, compatible conversation history, and tool results to its configured remote service. Codex normally connects to OpenAI services; Claude Code normally connects to Anthropic or a user-configured compatible service; ReClaude uses the service configured by that CLI.
+When you start a turn, the selected provider CLI may send your prompt, selected note context, attached images, compatible conversation history, and tool results to its configured remote service. Codex normally connects to OpenAI services, Claude Code to Anthropic or a user-configured compatible service, ReClaude to its configured service, and Gemini CLI to Google.
 
 The plugin does not operate a proxy server and does not store provider API keys. Provider subprocesses use authentication already configured on the device.
 
@@ -58,6 +68,7 @@ Read-only mode requests a read-only provider sandbox. Workspace-write mode allow
 
 - Device-local settings, executable paths, conversation cache, and provider runtime identifiers are stored in the plugin's `data.json` through Obsidian's plugin data API.
 - Optional cross-device conversation records are stored as Markdown under `AI Workspace/Conversations/` in the Vault.
+- Gemini records use sync format 2. Devices with an older plugin skip those records. Existing Codex and Claude records continue to use format 1.
 - Pasted or selected images are stored using Obsidian's configured attachment location inside the Vault. Conversation records retain Vault-relative attachment metadata rather than Base64 image data.
 - Provider CLIs may keep their own sessions and logs outside the Vault according to their configuration.
 
@@ -91,7 +102,7 @@ Knowledge fusion turns conversations into note content without retyping:
 - **多选** in the history modal fuses several conversations (or all branches of one root) into a single note.
 - Sources are a generic layer: the options panel lists every source and lets you add more (**添加会话…**, **添加笔记…**, **添加文件夹…**) or remove them, so daily exported chat logs from several days, several conversations and ordinary notes can be fused together into one note. The command **知识融合：从多个会话、笔记或文件夹融合…** starts with an empty list; right-clicking a folder offers the same for everything inside it.
 - The file menu (and the commands **知识融合：把当前笔记里的 AI 对话整理成知识笔记** / **知识融合：把侧栏当前对话融合到当前笔记**) either turns an exported chat log (`### 🧑 我` / `### 🤖 Codex` sections, frontmatter `type: ai-conversation`) into a structured knowledge note, or uses the clicked note as the target for the sidebar conversation. New knowledge notes get a small frontmatter block and a backlink in that day's `复盘.md` when the source was a daily export.
-- Every fusion runs as a separate read-only provider call (`codex exec --ephemeral` or `claude -p`, 10 minute timeout, cancellable), returns a full preview with a line diff, and is only written after you confirm. Frontmatter is never sent to the provider and is preserved verbatim, line endings are kept, and a note edited while the fusion ran is not overwritten.
+- Every fusion runs as a separate read-only provider call (Codex, Claude, ReClaude, or Gemini, 10 minute timeout, cancellable), returns a full preview with a line diff, and is only written after you confirm. Frontmatter is never sent to the provider and is preserved verbatim, line endings are kept, and a note edited while the fusion ran is not overwritten.
 
 Knowledge fusion creates or edits knowledge notes; it is not a lossless transcript backup or an importer for `~/.claude/projects`. Keep original conversation archives when using it to summarize history. The separate **立即同步 AI Workspace 对话** command synchronizes this plugin's own conversations with `AI Workspace/Conversations/` without calling a model.
 

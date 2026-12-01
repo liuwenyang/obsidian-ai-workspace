@@ -1,10 +1,12 @@
 const path = require("path");
 
 const CONVERSATION_SYNC_SCHEMA_VERSION = 1;
+// Older readers map unknown providers to Codex. They must skip Gemini archives.
+const GEMINI_SYNC_SCHEMA_VERSION = 2;
 const DEFAULT_CONVERSATION_SYNC_FOLDER = "AI Workspace/Conversations";
 const SYNC_DATA_START = "<!-- AI_WORKSPACE_DATA_START -->";
 const SYNC_DATA_END = "<!-- AI_WORKSPACE_DATA_END -->";
-const SYNC_PROVIDER_IDS = new Set(["codex", "reclaude", "claude"]);
+const SYNC_PROVIDER_IDS = new Set(["codex", "reclaude", "claude", "gemini"]);
 
 function cleanSyncId(value) {
   return typeof value === "string" && value.trim() ? value.trim().slice(0, 200) : null;
@@ -94,7 +96,7 @@ function createConversationSyncDocument(conversationValue) {
     : [];
   return {
     kind: "ai-workspace-conversation",
-    schemaVersion: CONVERSATION_SYNC_SCHEMA_VERSION,
+    schemaVersion: providerId === "gemini" ? GEMINI_SYNC_SCHEMA_VERSION : CONVERSATION_SYNC_SCHEMA_VERSION,
     conversation: {
       id,
       providerId,
@@ -124,7 +126,7 @@ function serializeConversationSyncDocument(conversation) {
   const title = value.title.replace(/[\r\n]+/g, " ").trim() || "新对话";
   return [
     "---",
-    `ai_workspace_sync: ${CONVERSATION_SYNC_SCHEMA_VERSION}`,
+    `ai_workspace_sync: ${document.schemaVersion}`,
     `provider: ${yamlString(value.providerId)}`,
     `conversation_id: ${yamlString(value.id)}`,
     `updated_at: ${value.updatedAt}`,
@@ -159,11 +161,12 @@ function parseConversationSyncDocument(textValue) {
   if (
     !parsed ||
     parsed.kind !== "ai-workspace-conversation" ||
-    parsed.schemaVersion !== CONVERSATION_SYNC_SCHEMA_VERSION ||
+    ![CONVERSATION_SYNC_SCHEMA_VERSION, GEMINI_SYNC_SCHEMA_VERSION].includes(parsed.schemaVersion) ||
     !parsed.conversation
   ) {
     throw new Error("不支持的 AI Workspace 会话同步版本");
   }
+  if (!SYNC_PROVIDER_IDS.has(parsed.conversation.providerId)) throw new Error("无法识别同步会话的 AI 工具");
   return createConversationSyncDocument(parsed.conversation);
 }
 

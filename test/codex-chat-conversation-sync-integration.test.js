@@ -6,6 +6,11 @@ const {
 } = require("../conversation-sync-utils");
 
 class FakePlugin {
+  registerView() {}
+  addRibbonIcon() {}
+  addCommand() {}
+  registerEvent() {}
+  addSettingTab() {}
   async saveData(value) {
     this.savedData = value;
   }
@@ -104,14 +109,10 @@ const localConversation = {
 const files = new Map();
 let writes = 0;
 const plugin = new AgentWorkspacePlugin();
-plugin.settings = createSettings(localConversation);
-plugin.persistQueue = Promise.resolve();
-plugin.syncFileCache = new Map();
-plugin.isLoadingConversationSync = false;
-plugin.lastConversationSyncError = "";
-plugin.lastConversationSyncWriteCount = 0;
+plugin.loadData = async () => createSettings(localConversation);
 plugin.app = {
   vault: {
+    on: () => {},
     getFiles: () => [...files.values()].filter((file) => typeof file.extension === "string"),
     getAbstractFileByPath: (filePath) => files.get(filePath) || null,
     createFolder: async (folderPath) => {
@@ -130,24 +131,57 @@ plugin.app = {
     },
   },
   workspace: {
+    on: () => {},
+    getActiveViewOfType: () => null,
     getLeavesOfType: () => [],
   },
 };
 
 (async () => {
-  await plugin.persist();
+  await plugin.onload();
+  assert.strictEqual(plugin.settings.activeProvider, "codex");
+  assert.strictEqual(plugin.settings.geminiPath, "");
+  assert.strictEqual(plugin.getActiveConversation("gemini").providerId, "gemini");
+  assert.deepStrictEqual(plugin.getHistory("gemini"), []);
   const syncPath = "AI Workspace/Conversations/codex/sync-integration.md";
   const synchronizedFile = files.get(syncPath);
   assert(synchronizedFile, "existing data.json conversation should be exported on first persist");
   assert.strictEqual(writes, 1);
   assert(!synchronizedFile.content.includes("C:\\local\\codex.cmd"));
   assert(!synchronizedFile.content.includes("local-thread"));
-  const exported = parseConversationSyncDocument(synchronizedFile.content).conversation;
+  const codexDocument = parseConversationSyncDocument(synchronizedFile.content);
+  assert.strictEqual(codexDocument.schemaVersion, 1, "existing clients must still read Codex archives");
+  const exported = codexDocument.conversation;
   assert.strictEqual(exported.messages.length, 1);
   assert.strictEqual(exported.messages[0].providerTurnId, undefined);
 
   await plugin.persist();
   assert.strictEqual(writes, 1, "unchanged sync content must not be rewritten");
+
+  const gemini = plugin.getActiveConversation("gemini");
+  await plugin.saveConversation("gemini", [
+    { ...message("gemini-first", "user", "Gemini sync test"), providerId: "gemini" },
+  ]);
+  await plugin.updateSession("gemini", "gemini-local-session");
+  const geminiFile = files.get(`AI Workspace/Conversations/gemini/${gemini.id}.md`);
+  assert.ok(geminiFile);
+  assert(!geminiFile.content.includes("gemini-local-session"));
+  const geminiDocument = parseConversationSyncDocument(geminiFile.content);
+  assert.strictEqual(geminiDocument.schemaVersion, 2, "v1 clients would misclassify Gemini as Codex");
+  assert.strictEqual(geminiFile.content, serializeConversationSyncDocument(geminiDocument.conversation));
+  assert.strictEqual(geminiDocument.conversation.messages[0].providerId, "gemini");
+
+  const secondDevice = new AgentWorkspacePlugin();
+  secondDevice.app = plugin.app;
+  secondDevice.loadData = async () => ({ activeProvider: "gemini" });
+  await secondDevice.onload();
+  assert.strictEqual(secondDevice.settings.activeProvider, "gemini");
+  const restoredGemini = secondDevice.getActiveConversation("gemini");
+  assert.strictEqual(restoredGemini.id, gemini.id);
+  assert.strictEqual(restoredGemini.sessionId, null);
+  assert.strictEqual(restoredGemini.branchKind, "compatible");
+  assert.deepStrictEqual(restoredGemini.messages.map((item) => item.id), ["gemini-first"]);
+  assert.deepStrictEqual(secondDevice.getConversations("codex").map((item) => item.id), [localConversation.id]);
 
   const remoteConversation = {
     ...exported,
