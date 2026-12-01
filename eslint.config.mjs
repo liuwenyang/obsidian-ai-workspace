@@ -25,7 +25,7 @@ export default defineConfig(
       "obsidianmd/ui/sentence-case": [
         "warn",
         {
-          brands: ["AI Workspace", "ChatGPT", "Claude", "Claude Code", "Codex", "Gemini", "Gemini CLI", "Markdown", "Obsidian", "ReClaude", "Shift", "WebP"],
+          brands: ["AI Workspace", "Antigravity", "Antigravity CLI", "ChatGPT", "Claude", "Claude Code", "Codex", "Gemini", "Gemini CLI", "Markdown", "Obsidian", "ReClaude", "Shift", "WebP"],
           acronyms: ["AI", "API", "CLI", "GIF", "JPEG", "MCP", "PNG", "YAML"],
           ignoreRegex: ["(?:^|\\s)(?:/|~/)"],
         },

@@ -3,7 +3,7 @@
   "name": "AI Workspace for Codex and Claude",
   "version": "0.8.0",
   "minAppVersion": "1.7.2",
-  "description": "Chat with Codex, Claude Code, ReClaude, and Gemini CLI from the sidebar, with streaming, note context, branching, and synced history.",
+  "description": "Discover installed Codex, Claude Code, ReClaude, Gemini CLI, OpenCode, and Antigravity CLI tools and chat with their models in the sidebar.",
   "author": "Silence",
   "authorUrl": "https://github.com/liuwenyang",
   "isDesktopOnly": true

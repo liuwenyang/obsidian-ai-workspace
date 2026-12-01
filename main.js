@@ -60,7 +60,9 @@ function resolveNpmShimScript(shimPath, options = {}) {
   const readFileSync = options.readFileSync || fs.readFileSync;
   try {
     const source = readFileSync(shimPath, "utf8");
-    const match = source.match(/%dp0%[\\/]+([^"\r\n]+?\.(?:cjs|mjs|js))"/i);
+    const match = source.match(/^\s*"%dp0%[\\/]+(node_modules[\\/][^"\r\n]+?\.(?:exe|com))"\s+%\*\s*$/im) ||
+      source.match(/%dp0%[\\/]+([^"\r\n]+?\.(?:cjs|mjs|js))"/i) ||
+      source.match(/"%_prog%"\s+"%dp0%[\\/]+(node_modules[\\/]opencode-ai[\\/]bin[\\/]opencode)"\s+%\*/i);
     if (!match) return "";
     const base = pathApi.dirname(shimPath);
     const relativeScript = match[1].split(/[\\/]+/).join(pathApi.sep);
@@ -91,6 +93,31 @@ function prepareSpawnInvocation(command, args = [], options = {}) {
   // entry point with node.exe so stdio remains attached and file paths never
   // pass through command-shell parsing.
   const scriptPath = resolveNpmShimScript(resolvedCommand, options);
+  // Current npm releases of Claude Code link the CLI directly to a native executable.
+  if (scriptPath && /\.(exe|com)$/i.test(scriptPath)) return { command: scriptPath, args: normalizedArgs };
+  if (scriptPath && /[\\/]opencode-ai[\\/]bin[\\/]opencode$/i.test(scriptPath)) {
+    // Its npm launcher spawns a second process. Launch the platform package
+    // directly so stopping the sidebar also stops the model request on Windows.
+    const env = options.env || process.env;
+    if (env.OPENCODE_BIN_PATH) {
+      const native = env.OPENCODE_BIN_PATH;
+      if (pathApi.isAbsolute(native) && /\.(exe|com)$/i.test(native) && existsSync(native)) {
+        return { command: native, args: normalizedArgs };
+      }
+      throw new Error("OpenCode 配置的 OPENCODE_BIN_PATH 不是可执行文件");
+    }
+    const arch = options.arch || process.arch;
+    const packageName = "opencode-windows-" + arch;
+    const packages = arch === "x64" ? [packageName + "-baseline", packageName] : [packageName];
+    const packageDir = pathApi.dirname(pathApi.dirname(scriptPath));
+    for (const name of packages) {
+      for (const modules of [pathApi.join(packageDir, "node_modules"), pathApi.dirname(packageDir)]) {
+        const native = pathApi.join(modules, name, "bin", "opencode.exe");
+        if (existsSync(native)) return { command: native, args: normalizedArgs };
+      }
+    }
+    throw new Error("OpenCode 的 Windows 平台程序未安装");
+  }
   const adjacentNode = pathApi.join(pathApi.dirname(resolvedCommand), "node.exe");
   const nodeCommand = existsSync(adjacentNode) ? adjacentNode : findSpawnableOnPath("node", options);
   if (scriptPath && nodeCommand && [".exe", ".com"].includes(pathApi.extname(nodeCommand).toLowerCase())) {
@@ -858,19 +885,9 @@ class CodexAppServerClient {
   }
 }
 
-const CODEX_AUTO_MODEL = {
-  value: "",
-  label: "自动",
-  description: "使用 Codex 当前默认模型",
-};
-const CLAUDE_MODELS = [
-  { value: "sonnet", label: "Sonnet" },
-  { value: "haiku", label: "Haiku" },
-  { value: "opus", label: "Opus" },
-  { value: "fable", label: "Fable" },
-];
+const CLI_DEFAULT_MODEL = { value: "", label: "CLI 默认", description: "使用此工具当前配置的默认模型" };
 
-const CLAUDE_EFFORTS = [
+const CLI_EFFORTS = [
   { value: "", label: "默认" },
   { value: "low", label: "低" },
   { value: "medium", label: "中" },
@@ -929,36 +946,122 @@ function loadCodexEffortOptions(selectedModel = "") {
   return { options, fastTier };
 }
 
-function existingPath(candidates) {
-  for (const candidate of candidates) {
-    const resolved = resolveExecutableCommand(candidate);
-    if (resolved && path.isAbsolute(resolved) && fs.existsSync(resolved)) return resolved;
+function defaultCliEntry(command, modelNames, extraPaths = {}) {
+  const paths = {};
+  const directories = {
+    win32: ["~/.local/bin", "%APPDATA%/npm", "~/.volta/bin", "~/.bun/bin"],
+    darwin: ["~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.volta/bin", "~/.bun/bin"],
+    linux: ["~/.local/bin", "/usr/local/bin", "/usr/bin", "~/.volta/bin", "~/.bun/bin"],
+  };
+  for (const [platform, dirs] of Object.entries(directories)) {
+    paths[platform] = [...(extraPaths[platform] || []), ...dirs.map((dir) => dir + "/" + command)];
+  }
+  return {
+    enabled: true,
+    command,
+    paths,
+    models: [{ value: "", label: "自动" }, ...modelNames.map(([value, label]) => ({ value, label }))],
+  };
+}
+
+const DEFAULT_CLAUDE_ALIASES = [["sonnet", "Sonnet"], ["opus", "Opus"], ["haiku", "Haiku"]];
+const DEFAULT_CLI_PROVIDERS = {
+  codex: defaultCliEntry("codex", [], { darwin: ["/Applications/ChatGPT.app/Contents/Resources/codex"] }),
+  reclaude: defaultCliEntry("reclaude", DEFAULT_CLAUDE_ALIASES, { win32: ["%LOCALAPPDATA%/Programs/reclaude/bin/reclaude"] }),
+  claude: defaultCliEntry("claude", DEFAULT_CLAUDE_ALIASES),
+  gemini: {
+    ...defaultCliEntry("gemini", [["pro", "Pro"], ["flash", "Flash"], ["flash-lite", "Flash-Lite"]]),
+    enabled: false,
+  },
+  opencode: defaultCliEntry("opencode", [], { darwin: ["~/.opencode/bin/opencode"], linux: ["~/.opencode/bin/opencode"] }),
+  antigravity: defaultCliEntry("agy", [], {
+    win32: ["%LOCALAPPDATA%/agy/bin/agy"],
+  }),
+};
+
+function parseProviderCatalog({ providers }) {
+  if (!providers || typeof providers !== "object" || Array.isArray(providers)) throw new Error("缺少 providers 对象");
+  const catalog = {};
+  for (const [id, value] of Object.entries(providers)) {
+    if (!Object.hasOwn(DEFAULT_CLI_PROVIDERS, id)) throw new Error("未支持的 CLI：" + id);
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(id + " 的配置应为对象");
+    const config = { ...DEFAULT_CLI_PROVIDERS[id], ...value };
+    if (typeof config.enabled !== "boolean" || typeof config.command !== "string" || !config.command.trim()) {
+      throw new Error(id + " 的 enabled 应为布尔值，command 应为命令名或路径");
+    }
+    if (!config.paths || typeof config.paths !== "object" || Array.isArray(config.paths) || !Array.isArray(config.models)) {
+      throw new Error(id + " 的 paths 应为对象，models 应为列表");
+    }
+    for (const entries of Object.values(config.paths)) {
+      if (!Array.isArray(entries) || !entries.every((p) => typeof p === "string")) throw new Error(id + " 的平台路径应为字符串列表");
+    }
+    catalog[id] = { ...config, paths: { ...DEFAULT_CLI_PROVIDERS[id].paths, ...config.paths } };
+  }
+  return catalog;
+}
+
+function loadProviderCatalog(file) {
+  const document = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+  const catalog = parseProviderCatalog(document);
+  if (document.catalogVersion != null) return catalog;
+
+  // A previous full catalog receives the new default. A hand-picked subset
+  // keeps its membership, including any explicitly disabled entries.
+  const previousIds = ["codex", "claude", "reclaude", "gemini", "opencode"];
+  if (previousIds.every((id) => Object.hasOwn(catalog, id)) && !catalog.antigravity) {
+    document.providers.antigravity = DEFAULT_CLI_PROVIDERS.antigravity;
+    catalog.antigravity = DEFAULT_CLI_PROVIDERS.antigravity;
+  }
+  document.catalogVersion = 2;
+  const temporary = file + "." + require("node:crypto").randomUUID() + ".tmp";
+  fs.writeFileSync(temporary, JSON.stringify(document, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+  try {
+    fs.renameSync(temporary, file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+  return catalog;
+}
+
+function expandCliPath(value) {
+  const raw = value.trim().replace(/^"(.*)"$/, "$1");
+  const expanded = raw.replace(/%([\w()]+)%/g, (literal, key) => process.env[key] || literal);
+  return /^~[\\/]/.test(expanded) ? path.join(os.homedir(), expanded.slice(2)) : expanded;
+}
+
+function isLaunchableCli(file) {
+  try {
+    if (!fs.statSync(file).isFile()) return false;
+    if (process.platform === "win32") {
+      if (!/\.(exe|com|cmd|bat)$/i.test(file)) return false;
+      prepareSpawnInvocation(file);
+    } else {
+      fs.accessSync(file, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveInstalledCli(config, override) {
+  if (!config?.enabled) return "";
+  for (const value of [override, config.command, ...(config.paths[process.platform] || [])]) {
+    if (!value) continue;
+    const candidate = expandCliPath(value);
+    if (path.isAbsolute(candidate)) {
+      const resolved = resolveExecutableCommand(candidate, { existsSync: isLaunchableCli });
+      if (isLaunchableCli(resolved)) return resolved;
+    } else if (!/[\\/]/.test(candidate)) {
+      const resolved = findSpawnableOnPath(candidate, { existsSync: isLaunchableCli });
+      if (resolved) return resolved;
+    }
   }
   return "";
 }
 
-function findOnPath(commandName) {
-  return findSpawnableOnPath(commandName);
-}
-
-function configuredOrFallback(configured, candidates, commandName) {
-  if (configured) {
-    const resolved = resolveExecutableCommand(configured);
-    return path.isAbsolute(resolved) ? resolved : findOnPath(resolved) || resolved;
-  }
-  return existingPath(candidates) || findOnPath(commandName) || commandName;
-}
-
-function configuredAvailable(configured, candidates, commandName, assumePath = false) {
-  if (configured) {
-    const resolved = resolveExecutableCommand(configured);
-    return path.isAbsolute(resolved) ? fs.existsSync(resolved) : Boolean(findOnPath(resolved));
-  }
-  return Boolean(existingPath(candidates) || findOnPath(commandName)) || assumePath;
-}
-
-function loadCodexModels(selectedModel = "") {
-  const models = [CODEX_AUTO_MODEL];
+function loadCodexModels() {
+  const models = [];
   try {
     for (const model of readCodexModelsCache()) {
       if (!model || model.visibility !== "list" || typeof model.slug !== "string") continue;
@@ -971,10 +1074,139 @@ function loadCodexModels(selectedModel = "") {
   } catch {
     // Codex creates this cache after login. Keep the automatic option if it is unavailable.
   }
-  if (selectedModel && !models.some((model) => model.value === selectedModel)) {
-    models.push({ value: selectedModel, label: selectedModel, description: "已保存的自定义模型" });
-  }
   return models;
+}
+
+function withProviderModels(provider, settings, configured, directories) {
+  const entry = directories?.get(provider.id);
+  const lookup = entry && entry.command === provider.command() ? entry : null;
+  const reported = provider.id === "codex" ? loadCodexModels() : lookup?.models;
+  const source = reported?.length ? (provider.id === "codex" ? "cache" : "cli") : "configured";
+  let sourceLabel = { cache: "Codex 的本机模型缓存", cli: "本机 CLI 返回的模型列表", configured: "配置文件中的备用模型列表" }[source];
+  if (lookup?.failed) {
+    const query = provider.id === "opencode" ? "opencode models" : provider.id === "antigravity" ? "agy models" : provider.shortLabel + " 模型查询";
+    const reason = lookup.authRequired ? "需要登录，请在终端运行 agy" : "未成功";
+    sourceLabel = `${query} ${reason}，正在使用${source === "cli" ? "上次成功读取的模型列表" : sourceLabel}`;
+  }
+  const options = new Map([["", CLI_DEFAULT_MODEL]]);
+  for (const model of (source === "configured" ? configured : reported) || []) {
+    if (typeof model?.value !== "string" || !model.value || options.has(model.value)) continue;
+    options.set(model.value, {
+      value: model.value,
+      label: typeof model.label === "string" && model.label ? model.label : model.value,
+      description: typeof model.description === "string" && model.description ? model.description : sourceLabel,
+    });
+  }
+  const selected = settings.models[provider.id];
+  if (selected && !options.has(selected)) {
+    options.set(selected, {
+      value: selected, label: selected + "（已保存）", description: "会话保存的选择，当前列表未列出此模型",
+    });
+  }
+  return { ...provider, models: [...options.values()], modelSource: source, modelSourceLabel: sourceLabel,
+    modelLoading: Boolean(lookup?.pending), modelAuthRequired: Boolean(lookup?.authRequired) };
+}
+
+const CLAUDE_MODELS_REQUEST_ID = "obsidian-model-list";
+
+function parseCliModels(providerId, stdout) {
+  if (providerId === "antigravity") {
+    // agy models writes a padded ID / Label table. Single spaces may belong
+    // to either cell, e.g. "Orchestrator (Neon)" is itself a model selection.
+    const models = [];
+    for (const raw of stdout.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || /^(?:fetching available models\.\.\.|available models:?|models:?|no models available\.?)$/i.test(line)) continue;
+      const [value, label] = line.split(/(?: {2,}|\t+)/);
+      if (/^(?:id|model id|identifier|model)$/i.test(value) || !value || !/[\p{L}\p{N}]/u.test(value)) continue;
+      models.push({ value, label: label || value });
+    }
+    return models;
+  }
+  if (providerId === "opencode") {
+    return stdout.split(/\r?\n/).map((line) => line.trim())
+      .filter((line) => /^[\w.-]+\/[^\s\x00-\x1f]+$/u.test(line))
+      .map((value) => ({ value, label: value }));
+  }
+  if (providerId === "gemini") {
+    const result = JSON.parse(stdout);
+    if (!Array.isArray(result)) return [];
+    return result.filter((model) => typeof model?.id === "string" && model.id)
+      .map((model) => ({ value: model.id, label: model.displayName || model.id, description: model.description }));
+  }
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let event;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      continue; // CLI wrappers may also write a startup banner.
+    }
+    const response = event?.response;
+    if (event.type !== "control_response" || response?.request_id !== CLAUDE_MODELS_REQUEST_ID || response.subtype !== "success") continue;
+    const models = response.response?.models;
+    return Array.isArray(models) ? models.filter((model) => typeof model?.value === "string" && model.value)
+      .map((model) => ({ value: model.value === "default" ? "" : model.value, label: model.displayName || model.value, description: model.description })) : [];
+  }
+  return [];
+}
+
+// These are metadata requests. Claude's SDK initialize frame contains no user
+// turn, and the process does not persist a conversation or start hooks and MCPs.
+async function queryCliModels(id, command, cwd, signal) {
+  let args;
+  let input = "";
+  if (id === "gemini") args = ["models", "list", "--output-format", "json"];
+  else if (id === "opencode" || id === "antigravity") args = ["models"];
+  else {
+    args = ["-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
+      "--no-session-persistence", "--strict-mcp-config", "--settings", '{"disableAllHooks":true}', "--disable-slash-commands", "--tools", ""];
+    input = JSON.stringify({ type: "control_request", request_id: CLAUDE_MODELS_REQUEST_ID, request: { subtype: "initialize" } }) + "\n";
+  }
+  const env = agentSpawnEnv(id);
+  if (id === "opencode") env.OPENCODE_DISABLE_MODELS_FETCH = "true";
+  const invocation = prepareSpawnInvocation(command, args, { env });
+  const stdout = await new Promise((resolve, reject) => {
+    const child = spawn(invocation.command, invocation.args, {
+      cwd, env, windowsHide: true, shell: false, signal, stdio: ["pipe", "pipe", id === "antigravity" ? "pipe" : "ignore"],
+    });
+    let output = "";
+    let authRequired = false;
+    if (id === "antigravity") {
+      let tail = "";
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk) => {
+        const text = tail + chunk;
+        authRequired ||= /please sign in to view available models/i.test(text);
+        tail = text.slice(-64);
+      });
+    }
+    const timer = nodeTimers.setTimeout(() => {
+      child.kill();
+      reject(new Error("CLI model query timed out"));
+    }, id === "antigravity" ? 45000 : 15000);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      output += chunk;
+      if (output.length > 2 * 1024 * 1024) {
+        child.kill();
+        reject(new Error("CLI model list exceeds the size limit"));
+      }
+    });
+    child.once("error", (error) => { nodeTimers.clearTimeout(timer); reject(error); });
+    child.once("close", (code) => {
+      nodeTimers.clearTimeout(timer);
+      if (id === "antigravity" && (authRequired || /please sign in to view available models/i.test(output))) {
+        const error = new Error("Antigravity CLI requires sign-in");
+        error.code = "AGY_SIGN_IN_REQUIRED";
+        reject(error);
+      } else if (code === 0) resolve(output);
+      else reject(new Error("CLI model query failed"));
+    });
+    child.stdin.on("error", () => {}); // Older CLI versions may exit before reading stdin.
+    child.stdin.end(input);
+  });
+  return parseCliModels(id, stdout);
 }
 
 function tokenUsage(value) {
@@ -1064,13 +1296,6 @@ function claudeArgs(settings, providerId, runOptions = {}) {
   if (sessionId && runOptions.forkSession) args.push("--fork-session");
   return args;
 }
-
-const GEMINI_MODELS = [
-  { value: "", label: "自动", description: "使用 Gemini CLI 当前默认模型" },
-  { value: "pro", label: "Pro" },
-  { value: "flash", label: "Flash" },
-  { value: "flash-lite", label: "Flash-Lite" },
-];
 
 function parseGeminiEvent(event) {
   const actions = [];
@@ -1184,18 +1409,122 @@ function geminiArgs(settings, runOptions = {}, vaultPath = process.cwd()) {
   return args;
 }
 
-function createProviderRegistry(settings, vaultPath) {
-  const home = os.homedir();
-  const codexCandidates = ["/Applications/ChatGPT.app/Contents/Resources/codex"];
-  const reclaudeCandidates = [path.join(home, ".local", "bin", "reclaude")];
-  const geminiCandidates = process.platform === "win32"
-    ? [path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "npm", "gemini.cmd")]
-    : [path.join(home, ".local", "bin", "gemini"), "/opt/homebrew/bin/gemini", "/usr/local/bin/gemini"];
-  const claudeCandidates = [
-    path.join(home, ".local", "bin", "claude"),
-    "/opt/homebrew/bin/claude",
-    "/usr/local/bin/claude",
-  ];
+// OpenCode appends the selected agent's rules after the user's global ones.
+// A unique name avoids changing the permissions of any user-defined agent.
+const OPEN_CODE_READ_ONLY_AGENT = "obsidian-readonly-" + require("node:crypto").randomUUID();
+
+function openCodeEnv(base, allowEdits) {
+  let config;
+  try {
+    config = JSON.parse(base.OPENCODE_CONFIG_CONTENT || "{}");
+  } catch {
+    throw new Error("OpenCode 的 OPENCODE_CONFIG_CONTENT 必须是有效的 JSON");
+  }
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
+    throw new Error("OpenCode 的 OPENCODE_CONFIG_CONTENT 必须是 JSON 对象");
+  }
+  const childConfig = { ...config, share: "disabled" };
+  if (!allowEdits) {
+    childConfig.agent = {
+      ...config.agent,
+      [OPEN_CODE_READ_ONLY_AGENT]: { mode: "primary", permission: { "*": "deny" } },
+    };
+  }
+  return {
+    ...base,
+    OPENCODE_AUTO_SHARE: "0",
+    OPENCODE_DISABLE_SHARE: "1",
+    OPENCODE_CONFIG_CONTENT: JSON.stringify(childConfig),
+  };
+}
+
+function openCodeArgs(settings, runOptions = {}, imagePaths = []) {
+  const args = ["run", "--format", "json"];
+  if (!settings.allowEdits) args.push("--agent", OPEN_CODE_READ_ONLY_AGENT);
+  const model = typeof runOptions.model === "string" ? runOptions.model : settings.models.opencode;
+  if (model) args.push("--model", model);
+  const sessionId = Object.prototype.hasOwnProperty.call(runOptions, "sessionId")
+    ? runOptions.sessionId : settings.sessions.opencode;
+  if (sessionId) args.push("--session", sessionId);
+  for (const file of imagePaths) args.push("--file", file);
+  return args;
+}
+
+function parseOpenCodeEvent(event) {
+  const actions = [];
+  const part = event?.part;
+  if (event?.type === "step_start" && typeof event.sessionID === "string" && event.sessionID) {
+    actions.push({ kind: "session", id: event.sessionID });
+  } else if (event?.type === "text" && typeof part?.text === "string" && part.text) {
+    actions.push({ kind: "assistant", text: part.text });
+  } else if (event?.type === "tool_use" && part?.tool) {
+    actions.push({ kind: "status", text: `OpenCode 已调用 ${part.tool}` });
+  } else if (event?.type === "step_finish" && part?.tokens) {
+    actions.push({ kind: "usage", value: {
+      inputTokens: Number(part.tokens.input || 0), outputTokens: Number(part.tokens.output || 0),
+      cachedInputTokens: Number(part.tokens.cache?.read || 0), costUsd: Number(part.cost || 0),
+    } });
+  } else if (event?.type === "error") {
+    actions.push({ kind: "error", text: event.error?.data?.message || event.error?.name || "OpenCode 运行失败" });
+  }
+  return actions;
+}
+
+function antigravityArgs(settings, runOptions = {}) {
+  const args = ["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands"];
+  if (runOptions.allowEdits ?? settings.allowEdits) {
+    args.push("--mode", "accept-edits");
+  } else {
+    // Plan mode prepends /plan to the user's question. Strict tool permissions
+    // require approval even for pre-allowed tools, which headless runs cannot grant.
+    args.push("--settings", JSON.stringify({ agentMode: "", toolPermission: "strict" }));
+  }
+  const model = runOptions.model ?? settings.models.antigravity;
+  const sessionId = Object.hasOwn(runOptions, "sessionId") ? runOptions.sessionId : settings.sessions.antigravity;
+  const effort = settings.efforts?.antigravity;
+  if (model) args.push("--model", model);
+  if (sessionId) args.push("--conversation", sessionId);
+  if (effort) args.push("--effort", effort);
+  return args;
+}
+
+function parseAntigravityEvent(event) {
+  const actions = [];
+  if (event?.event === "init") {
+    if (typeof event.init?.model === "string" && event.init.model) actions.push({ kind: "model", value: event.init.model });
+    if (typeof event.conversation_id === "string" && event.conversation_id) actions.push({ kind: "session", id: event.conversation_id });
+  } else if (event?.event === "step_update") {
+    const step = event.step_update;
+    if (step?.step_type === "agent_response" && typeof step.text_delta === "string" && step.text_delta) {
+      actions.push({ kind: "assistantDelta", text: step.text_delta });
+    } else if (step?.step_type === "tool" && step.tool_name) {
+      actions.push({ kind: "status", text: `Antigravity · ${step.tool_name}` });
+    }
+  } else if (event?.event === "result" && event.result) {
+    const result = event.result;
+    if (result.usage) {
+      actions.push({ kind: "usage", value: { ...tokenUsage(result.usage), cachedInputTokens: Number(result.usage.cache_read_tokens || 0) } });
+    }
+    if (result.status !== "SUCCESS") {
+      actions.push({ kind: "error", text: result.error || `Antigravity 运行未完成（${result.status || "未知状态"}）` });
+    } else if (typeof result.response === "string" && result.response) {
+      actions.push({ kind: "assistant", text: result.response, fallback: true });
+    }
+  }
+  return actions;
+}
+
+function createProviderRegistry(settings, vaultPath, providerCatalog = DEFAULT_CLI_PROVIDERS, modelDirectories, discoveryCache = new Map()) {
+  function discovered(id) {
+    const config = providerCatalog[id];
+    const override = settings[id + "Path"] || "";
+    let cached = discoveryCache.get(id);
+    if (!cached || cached.config !== config || cached.override !== override) {
+      cached = { config, override, path: resolveInstalledCli(config, override) };
+      discoveryCache.set(id, cached);
+    }
+    return { available: Boolean(cached.path), command: () => cached.path };
+  }
   return [
     {
       id: "codex",
@@ -1205,9 +1534,7 @@ function createProviderRegistry(settings, vaultPath) {
       accent: "codex",
       supportsThreadModelSwitch: true,
       supportsAutomaticModelResetInThread: false,
-      models: loadCodexModels(settings.models.codex),
-      available: configuredAvailable(settings.codexPath, codexCandidates, "codex", true),
-      command: () => configuredOrFallback(settings.codexPath, codexCandidates, "codex"),
+      ...discovered("codex"),
       buildArgs: (imagePaths = [], runOptions = {}) => {
         const selectedModel = typeof runOptions.model === "string" ? runOptions.model : settings.models.codex;
         const model = selectedModel ? ["--model", selectedModel] : [];
@@ -1256,9 +1583,7 @@ function createProviderRegistry(settings, vaultPath) {
       accent: "claude",
       supportsThreadModelSwitch: true,
       supportsAutomaticModelResetInThread: false,
-      models: CLAUDE_MODELS,
-      available: configuredAvailable(settings.reclaudePath, reclaudeCandidates, "reclaude"),
-      command: () => configuredOrFallback(settings.reclaudePath, reclaudeCandidates, "reclaude"),
+      ...discovered("reclaude"),
       buildArgs: (_imagePaths, runOptions) => claudeArgs(settings, "reclaude", runOptions),
       parseEvent: (event) => parseClaudeEvent(event, "Claude"),
       emptyText: "Claude 已就绪",
@@ -1272,9 +1597,7 @@ function createProviderRegistry(settings, vaultPath) {
       accent: "claude",
       supportsThreadModelSwitch: true,
       supportsAutomaticModelResetInThread: false,
-      models: CLAUDE_MODELS,
-      available: configuredAvailable(settings.claudePath, claudeCandidates, "", false),
-      command: () => configuredOrFallback(settings.claudePath, claudeCandidates, "claude"),
+      ...discovered("claude"),
       buildArgs: (_imagePaths, runOptions) => claudeArgs(settings, "claude", runOptions),
       parseEvent: (event) => parseClaudeEvent(event, "Claude"),
       emptyText: "Claude Code 已就绪",
@@ -1288,16 +1611,45 @@ function createProviderRegistry(settings, vaultPath) {
       accent: "gemini",
       supportsThreadModelSwitch: true,
       supportsAutomaticModelResetInThread: true,
-      models: settings.models.gemini && !GEMINI_MODELS.some((model) => model.value === settings.models.gemini)
-        ? [...GEMINI_MODELS, { value: settings.models.gemini, label: settings.models.gemini }] : GEMINI_MODELS,
-      available: configuredAvailable(settings.geminiPath, geminiCandidates, "gemini"),
-      command: () => configuredOrFallback(settings.geminiPath, geminiCandidates, "gemini"),
+      ...discovered("gemini"),
       buildArgs: (_imagePaths, runOptions) => geminiArgs(settings, runOptions, vaultPath),
       parseEvent: parseGeminiEvent,
       emptyText: "Gemini 已就绪",
       emptyDescription: "使用本机 Gemini CLI 账号，讨论当前笔记与附件。",
     },
-  ];
+    {
+      id: "opencode",
+      label: "OpenCode",
+      shortLabel: "OpenCode",
+      icon: "terminal",
+      accent: "opencode",
+      supportsThreadModelSwitch: true,
+      supportsAutomaticModelResetInThread: false,
+      ...discovered("opencode"),
+      buildEnv: openCodeEnv,
+      buildArgs: (imagePaths, runOptions) => openCodeArgs(settings, runOptions, imagePaths),
+      parseEvent: parseOpenCodeEvent,
+      emptyText: "OpenCode 已就绪",
+      emptyDescription: "使用本机 OpenCode 已配置的模型讨论笔记和附件。",
+    },
+    {
+      id: "antigravity",
+      label: "Antigravity CLI",
+      shortLabel: "Antigravity",
+      icon: "orbit",
+      accent: "antigravity",
+      supportsThreadModelSwitch: true,
+      supportsAutomaticModelResetInThread: false,
+      supportsImageAttachments: false,
+      ...discovered("antigravity"),
+      buildArgs: (_imagePaths, runOptions) => antigravityArgs(settings, runOptions),
+      buildFusionArgs: (model) => antigravityArgs(settings, { model, sessionId: null, allowEdits: false }),
+      buildInput: (prompt) => JSON.stringify({ event: "user", message: { content: prompt } }) + "\n",
+      parseEvent: parseAntigravityEvent,
+      emptyText: "开始 Antigravity 对话",
+      emptyDescription: "使用本机 Antigravity CLI 的模型讨论笔记、选区和引用文本。",
+    },
+  ].map((provider) => withProviderModels(provider, settings, providerCatalog[provider.id]?.models, modelDirectories));
 }
 
 // ---- Knowledge fusion helpers (mirrored from fusion-utils.js; keep in sync) ----
@@ -1855,10 +2207,10 @@ const FUSION_ICON_SVG =
   '<path d="M10 24c20 0 24 26 48 26M10 76c20 0 24-26 48-26"/>' +
   "</g>";
 const VIEW_TYPE = "codex-chat-view";
-const PROVIDER_IDS = ["codex", "reclaude", "claude", "gemini"];
+const PROVIDER_IDS = ["codex", "reclaude", "claude", "gemini", "opencode", "antigravity"];
 const CONVERSATION_SYNC_SCHEMA_VERSION = 1;
-// Older readers map unknown providers to Codex. They must skip Gemini archives.
-const GEMINI_SYNC_SCHEMA_VERSION = 2;
+// V1 readers map unknown providers to Codex. Emit v2 for newer providers.
+const EXTENDED_PROVIDER_SYNC_VERSION = 2;
 const DEFAULT_CONVERSATION_SYNC_FOLDER = "AI Workspace/Conversations";
 const SYNC_DATA_START = "<!-- AI_WORKSPACE_DATA_START -->";
 const SYNC_DATA_END = "<!-- AI_WORKSPACE_DATA_END -->";
@@ -1875,16 +2227,18 @@ const DEFAULT_SETTINGS = {
   reclaudePath: "",
   claudePath: "",
   geminiPath: "",
-  models: { codex: "", reclaude: "sonnet", claude: "sonnet", gemini: "" },
-  efforts: { codex: "", reclaude: "", claude: "", gemini: "" },
+  opencodePath: "",
+  antigravityPath: "",
+  models: { codex: "", reclaude: "sonnet", claude: "sonnet", gemini: "", opencode: "", antigravity: "" },
+  efforts: Object.fromEntries(PROVIDER_IDS.map((id) => [id, ""])),
   codexFastMode: false,
   maxContextChars: 60000,
   includeCurrentNote: true,
   allowEdits: false,
-  sessions: { codex: null, reclaude: null, claude: null, gemini: null },
-  histories: { codex: [], reclaude: [], claude: [], gemini: [] },
-  conversations: { codex: [], reclaude: [], claude: [], gemini: [] },
-  activeConversationIds: { codex: null, reclaude: null, claude: null, gemini: null },
+  sessions: Object.fromEntries(PROVIDER_IDS.map((id) => [id, null])),
+  histories: Object.fromEntries(PROVIDER_IDS.map((id) => [id, []])),
+  conversations: Object.fromEntries(PROVIDER_IDS.map((id) => [id, []])),
+  activeConversationIds: Object.fromEntries(PROVIDER_IDS.map((id) => [id, null])),
   syncConversations: true,
   conversationSyncFolder: DEFAULT_CONVERSATION_SYNC_FOLDER,
   fusionState: {},
@@ -1981,7 +2335,7 @@ function createConversationSyncDocument(conversationValue) {
     : [];
   return {
     kind: "ai-workspace-conversation",
-    schemaVersion: providerId === "gemini" ? GEMINI_SYNC_SCHEMA_VERSION : CONVERSATION_SYNC_SCHEMA_VERSION,
+    schemaVersion: ["codex", "claude", "reclaude"].includes(providerId) ? CONVERSATION_SYNC_SCHEMA_VERSION : EXTENDED_PROVIDER_SYNC_VERSION,
     conversation: {
       id,
       providerId,
@@ -2042,7 +2396,7 @@ function parseConversationSyncDocument(textValue) {
   if (
     !parsed ||
     parsed.kind !== "ai-workspace-conversation" ||
-    ![CONVERSATION_SYNC_SCHEMA_VERSION, GEMINI_SYNC_SCHEMA_VERSION].includes(parsed.schemaVersion) ||
+    ![CONVERSATION_SYNC_SCHEMA_VERSION, EXTENDED_PROVIDER_SYNC_VERSION].includes(parsed.schemaVersion) ||
     !parsed.conversation
   ) {
     throw new Error("不支持的 AI Workspace 会话同步版本");
@@ -2519,6 +2873,9 @@ function agentSpawnEnv(providerId = "", base = process.env) {
 }
 
 function cliFailureReason(providerId, code, detail) {
+  if (providerId === "antigravity" && /please sign in|not (?:signed|logged) in|unauthenticated|authentication (?:is )?required/i.test(detail || "")) {
+    return "请在终端运行 agy 完成 Antigravity CLI 登录，再回到侧栏重试。";
+  }
   if (providerId === "gemini" && code === 41) {
     return "Gemini CLI 身份验证失败。请在终端运行 gemini 完成登录，再回到侧边栏重试。";
   }
@@ -3600,6 +3957,7 @@ class AgentWorkspaceView extends ItemView {
     const statusBar = this.contentEl.ownerDocument.querySelector(".status-bar");
     if (statusBar) resizeObserver.observe(statusBar);
     this.register(() => resizeObserver.disconnect());
+    this.setRunning(false);
     // Status items can appear after the view opens, without a workspace resize.
     this.registerInterval(ownerWindow.setInterval(() => this.syncStatusBarClearance(), 1000));
   }
@@ -3814,15 +4172,30 @@ class AgentWorkspaceView extends ItemView {
 
   populateProviderSelect() {
     this.providerSelect.empty();
-    for (const provider of this.plugin.getAvailableProviders()) {
+    const available = this.plugin.getAvailableProviders();
+    const hasActive = available.some((provider) => provider.id === this.activeProviderId);
+    if (!hasActive) {
+      this.providerSelect.createEl("option", {
+        value: "", text: available.length ? "选择本机 CLI" : "未检测到 CLI",
+      }).disabled = true;
+    }
+    for (const provider of available) {
       this.providerSelect.createEl("option", { value: provider.id, text: provider.label });
     }
-    this.providerSelect.value = this.activeProviderId;
+    this.providerSelect.value = hasActive ? this.activeProviderId : "";
+    this.providerSelect.disabled = this.isRunning() || !available.length;
   }
 
-  renderModelSelect() {
+  renderModelSelect(query = true) {
     const provider = this.provider();
     this.modelSelect.empty();
+    this.modelSelect.disabled = this.isRunning() || !provider.available;
+    if (!provider.available) {
+      this.modelSelect.createEl("option", { value: "", text: "无可用模型" });
+      this.modelSelect.setAttr("title", "请在插件设置中重新检测本机 CLI");
+      this.renderSpeedControls();
+      return;
+    }
     for (const model of provider.models) {
       this.modelSelect.createEl("option", {
         value: model.value,
@@ -3834,16 +4207,42 @@ class AgentWorkspaceView extends ItemView {
     this.modelSelect.toggleClass("is-single", provider.models.length <= 1);
     this.updateModelTitle();
     this.renderSpeedControls();
+    if (query) void this.loadModelChoices(provider.id);
+  }
+
+  async loadModelChoices(providerId, force = false) {
+    if (!this.plugin.refreshProviderModels) return;
+    const changed = await this.plugin.refreshProviderModels(providerId, force);
+    if (this.isClosed || this.activeProviderId !== providerId) return;
+    if (changed) this.renderModelSelect(false);
+    else this.updateModelTitle();
+  }
+
+  async refreshCliChoices(forceModels = false) {
+    if (this.isRunning() || !this.providerSelect || this.isClosed) return;
+    this.populateProviderSelect();
+    const available = this.plugin.getAvailableProviders();
+    const hasDraft = this.inputEl?.value || this.draftAttachments.length || this.draftQuotes.length;
+    if (!this.provider().available && available.length && !hasDraft) {
+      await this.switchProvider(available[0].id);
+      this.populateProviderSelect();
+    } else {
+      this.renderModelSelect(false);
+      this.renderHistory();
+      this.setRunning(false);
+    }
+    if (this.provider().available) await this.loadModelChoices(this.activeProviderId, forceModels);
   }
 
   renderSpeedControls() {
     if (!this.effortSelect || !this.fastButton) return;
     const providerId = this.activeProviderId;
-    this.effortSelect.hidden = providerId === "gemini";
-    this.fastButton.hidden = providerId !== "codex";
-    if (providerId === "gemini") return;
+    const available = this.provider().available;
+    this.effortSelect.hidden = !available || !["codex", "claude", "reclaude", "antigravity"].includes(providerId);
+    this.fastButton.hidden = !available || providerId !== "codex";
+    if (this.effortSelect.hidden) return;
     const current = (this.plugin.settings.efforts && this.plugin.settings.efforts[providerId]) || "";
-    let options = CLAUDE_EFFORTS;
+    let options = CLI_EFFORTS;
     let fastTier = null;
     if (providerId === "codex") {
       const loaded = loadCodexEffortOptions(this.plugin.settings.models.codex || "");
@@ -3898,7 +4297,7 @@ class AgentWorkspaceView extends ItemView {
   updateModelTitle() {
     const provider = this.provider();
     const selected = provider.models.find((model) => model.value === this.modelSelect.value);
-    this.modelSelect.setAttr("title", selected && selected.description ? selected.description : "选择模型");
+    this.modelSelect.setAttr("title", [provider.modelSourceLabel, selected?.description].filter(Boolean).join("\n") || "选择模型");
   }
 
   updateConversationChrome() {
@@ -3954,7 +4353,7 @@ class AgentWorkspaceView extends ItemView {
       new Notice("请先停止当前回答，再切换 AI");
       return;
     }
-    if (!this.plugin.getProvider(providerId)) return;
+    if (!this.plugin.getProvider(providerId)?.available) return;
     this.clearDraftQuotes();
     this.clearDraftAttachments();
     this.draftRevisionOf = null;
@@ -3968,6 +4367,7 @@ class AgentWorkspaceView extends ItemView {
     this.updateContextBar();
     this.updateReferenceHint();
     this.updateConversationChrome();
+    this.setRunning(false);
   }
 
   async changeModel(model) {
@@ -4053,6 +4453,10 @@ class AgentWorkspaceView extends ItemView {
   }
 
   async importImageFiles(files) {
+    if (this.provider()?.supportsImageAttachments === false) {
+      new Notice("当前 CLI 的侧栏接口只接受文本，可附加笔记或选区");
+      return;
+    }
     if (this.isRunning()) {
       new Notice("请等待当前回答结束后再添加图片");
       return;
@@ -4182,6 +4586,11 @@ class AgentWorkspaceView extends ItemView {
     if (this.messages.length === 0) {
       const provider = this.provider();
       const empty = this.messagesEl.createDiv({ cls: "codex-chat-empty" });
+      if (!provider.available) {
+        empty.createDiv({ cls: "codex-chat-empty-title", text: "请选择已安装的 CLI" });
+        empty.createDiv({ cls: "codex-chat-empty-desc", text: "安装工具或修改配置后，在插件设置中点击「重新检测」。" });
+        return;
+      }
       const icon = empty.createDiv({ cls: `codex-chat-empty-icon is-${provider.accent}` });
       setIcon(icon, provider.icon);
       empty.createDiv({ cls: "codex-chat-empty-title", text: provider.emptyText });
@@ -4466,16 +4875,19 @@ class AgentWorkspaceView extends ItemView {
   }
 
   setRunning(running, text = "") {
-    this.sendButton.disabled = running;
+    const provider = this.provider();
+    const available = provider?.available;
+    this.sendButton.disabled = running || !available;
     this.inputEl.disabled = running;
-    if (this.imageButton) this.imageButton.disabled = running || this.isImportingAttachments;
-    if (this.imageInput) this.imageInput.disabled = running || this.isImportingAttachments;
-    this.providerSelect.disabled = running;
-    this.modelSelect.disabled = running;
+    const imagesDisabled = running || this.isImportingAttachments || provider?.supportsImageAttachments === false;
+    if (this.imageButton) this.imageButton.disabled = imagesDisabled;
+    if (this.imageInput) this.imageInput.disabled = imagesDisabled;
+    this.providerSelect.disabled = running || !this.plugin.getAvailableProviders().length;
+    this.modelSelect.disabled = running || !available;
     if (this.effortSelect) this.effortSelect.disabled = running;
     if (this.fastButton) this.fastButton.disabled = running;
     if (this.historyButton) this.historyButton.disabled = running;
-    if (this.fusionButton) this.fusionButton.disabled = running;
+    if (this.fusionButton) this.fusionButton.disabled = running || !available;
     this.stopButton.hidden = !running;
     this.statusEl.setText(text);
     this.contentEl.toggleClass("is-running", running);
@@ -4531,6 +4943,15 @@ class AgentWorkspaceView extends ItemView {
     if (!provider || !provider.available) {
       new Notice("当前 AI 工具不可用，请检查插件设置中的路径");
       return;
+    }
+    if (attachments.length && provider.supportsImageAttachments === false) {
+      new Notice("当前 CLI 的侧栏接口只接受文本，请移除草稿图片或切换 CLI");
+      return;
+    }
+    if (provider.id === "antigravity") {
+      this.statusEl.setText("正在检查 Antigravity CLI 登录状态…");
+      await this.plugin.ensureProviderReady(provider.id);
+      if (this.sendPreparationCancelled || this.isClosed) return;
     }
     let imagePaths;
     try {
@@ -4660,14 +5081,15 @@ class AgentWorkspaceView extends ItemView {
     let child;
     try {
       const env = agentSpawnEnv(provider.id);
+      const spawnEnv = provider.buildEnv ? provider.buildEnv(env, this.plugin.settings.allowEdits) : env;
       const invocation = prepareSpawnInvocation(
         provider.command(),
         provider.buildArgs(imagePaths, run.cliOptions || {}),
-        { env },
+        { env: spawnEnv },
       );
       child = spawn(invocation.command, invocation.args, {
         cwd: this.plugin.vaultPath,
-        env,
+        env: spawnEnv,
         shell: false,
         stdio: ["pipe", "pipe", "pipe"],
       });
@@ -4692,7 +5114,7 @@ class AgentWorkspaceView extends ItemView {
       if (this.child === child) this.stderrBuffer = (this.stderrBuffer + "\n" + shortError(error)).slice(-12000);
     });
     child.on("close", (code, signal) => void this.finishRun(child, code, signal));
-    child.stdin.end(prompt);
+    child.stdin.end(provider.buildInput ? provider.buildInput(prompt) : prompt);
   }
 
   async startCodexAppServerRun(run, prompt, imagePaths) {
@@ -5405,26 +5827,51 @@ class AgentWorkspaceSettingTab extends PluginSettingTab {
     this.plugin = plugin;
   }
 
+  async refreshSidebars(forceModels) {
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
+      if (leaf.view instanceof AgentWorkspaceView) await leaf.view.refreshCliChoices(forceModels);
+    }
+    this.pathsChanged = false;
+  }
+
+  hide() {
+    if (this.pathsChanged) void this.refreshSidebars(false);
+  }
+
   display() {
     const { containerEl } = this;
     containerEl.empty();
     containerEl.createEl("p", {
       cls: "setting-item-description",
-      text: "AI Workspace 使用本机 Codex、ReClaude、Claude Code 或 Gemini CLI 的登录状态。",
+      text: "工具菜单只显示这台电脑上已启用且能找到的 CLI。路径留空时自动查找。",
     });
 
     new Setting(containerEl)
-      .setName("Codex 可执行文件")
-      .setDesc("留空时优先使用 ChatGPT 应用内置的 Codex。")
-      .addText((text) =>
-        text
-          .setPlaceholder("/Applications/ChatGPT.app/Contents/Resources/codex")
-          .setValue(this.plugin.settings.codexPath)
-          .onChange(async (value) => {
-            this.plugin.settings.codexPath = value.trim();
-            await this.plugin.persist();
-          }),
-      );
+      .setName("本机 CLI 配置")
+      .setDesc(`可以在 ${this.plugin.providerCatalogPath || "cli-providers.json"} 调整启用状态、命令与查找位置。`)
+      .addButton((button) => button.setButtonText("重新检测").onClick(async () => {
+        if (!this.plugin.reloadProviderCatalog()) return;
+        await this.refreshSidebars(true);
+        this.display();
+      }));
+
+    for (const provider of this.plugin.getProviders()) {
+      const key = `${provider.id}Path`;
+      const row = new Setting(containerEl).setName(`${provider.label} 可执行文件`);
+      const describe = () => {
+        const current = this.plugin.getProvider(provider.id);
+        row.setDesc(current.available ? `已检测到 ${current.command()}` :
+          this.plugin.providerCatalog && !this.plugin.providerCatalog[provider.id]?.enabled ? "配置文件中已关闭" : "未检测到可执行文件");
+      };
+      describe();
+      row.addText((text) => text.setPlaceholder("自动查找").setValue(this.plugin.settings[key] || "")
+        .onChange(async (value) => {
+          this.plugin.settings[key] = value.trim();
+          this.pathsChanged = true;
+          describe();
+          await this.plugin.persist();
+        }));
+    }
 
     new Setting(containerEl)
       .setName("Codex 交互后端")
@@ -5444,42 +5891,6 @@ class AgentWorkspaceSettingTab extends PluginSettingTab {
             await this.plugin.persist();
             this.plugin.refreshViews();
           }),
-      );
-
-    new Setting(containerEl)
-      .setName("ReClaude 可执行文件")
-      .setDesc("留空时自动查找 ~/.local/bin/reclaude。")
-      .addText((text) =>
-        text
-          .setPlaceholder("~/.local/bin/reclaude")
-          .setValue(this.plugin.settings.reclaudePath)
-          .onChange(async (value) => {
-            this.plugin.settings.reclaudePath = value.trim();
-            await this.plugin.persist();
-          }),
-      );
-
-    new Setting(containerEl)
-      .setName("Claude Code 可执行文件")
-      .setDesc("可选；安装独立 Claude Code 后填写绝对路径。ReClaude 用户可以留空。")
-      .addText((text) =>
-        text.setPlaceholder("/path/to/claude").setValue(this.plugin.settings.claudePath).onChange(async (value) => {
-          this.plugin.settings.claudePath = value.trim();
-          await this.plugin.persist();
-        }),
-      );
-
-    new Setting(containerEl)
-      .setName("Gemini CLI 可执行文件")
-      .setDesc("默认自动查找已安装的 Gemini CLI。若已在终端登录，侧边栏仍未列出它，请填写可执行文件的完整路径。")
-      .addText((text) =>
-        text.setPlaceholder("/path/to/gemini").setValue(this.plugin.settings.geminiPath).onChange(async (value) => {
-          this.plugin.settings.geminiPath = value.trim();
-          await this.plugin.persist();
-          for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
-            if (leaf.view instanceof AgentWorkspaceView) leaf.view.populateProviderSelect();
-          }
-        }),
       );
 
     new Setting(containerEl)
@@ -5588,6 +5999,10 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
     addIcon(FUSION_ICON_ID, FUSION_ICON_SVG);
     this.settings = normalizeSettings((await this.loadData()) || {});
     this.vaultPath = this.getVaultPath();
+    const pluginDir = this.manifest?.dir || (this.manifest?.id && this.app.vault.configDir &&
+      path.join(this.app.vault.configDir, "plugins", this.manifest.id));
+    this.providerCatalogPath = pluginDir ? path.resolve(this.vaultPath, pluginDir, "cli-providers.json") : "";
+    this.reloadProviderCatalog();
     this.persistQueue = Promise.resolve();
     this.syncFileCache = new Map();
     this.syncReloadTimer = null;
@@ -5739,6 +6154,7 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
 
   async onunload() {
     this.unloaded = true;
+    this.cancelModelQueries();
     this.cancelFusionRun();
     if (this.syncReloadTimer) window.clearTimeout(this.syncReloadTimer);
     if (this.persistQueue) await this.persistQueue;
@@ -6106,12 +6522,80 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
     return { threadId: thread.id, model: resolvedModel };
   }
 
+  reloadProviderCatalog() {
+    this.discoveryCache = new Map();
+    if (!this.providerCatalogPath) return true;
+    try {
+      if (!fs.existsSync(this.providerCatalogPath)) {
+        try {
+          fs.writeFileSync(this.providerCatalogPath, JSON.stringify({ catalogVersion: 2, providers: DEFAULT_CLI_PROVIDERS }, null, 2) + "\n", { flag: "wx" });
+        } catch (error) {
+          if (error.code !== "EEXIST") throw error;
+        }
+      }
+      this.providerCatalog = loadProviderCatalog(this.providerCatalogPath);
+      return true;
+    } catch (error) {
+      if (!this.providerCatalog) this.providerCatalog = {};
+      new Notice("CLI 配置未加载：" + shortError(error));
+      return false;
+    }
+  }
+
   getProviders() {
-    return createProviderRegistry(this.settings, this.vaultPath);
+    this.discoveryCache ??= new Map();
+    return createProviderRegistry(this.settings, this.vaultPath, this.providerCatalog, this.providerModelDirectories, this.discoveryCache);
   }
 
   getAvailableProviders() {
     return this.getProviders().filter((provider) => provider.available);
+  }
+
+  refreshProviderModels(providerId, force = false) {
+    const provider = this.getProvider(providerId);
+    if (!provider?.available || providerId === "codex" || this.unloaded) return Promise.resolve(false);
+    this.providerModelDirectories ??= new Map();
+    const command = provider.command();
+    const existing = this.providerModelDirectories.get(providerId);
+    const same = existing?.command === command && existing.cwd === this.vaultPath;
+    if (same && existing.pending && !force) return existing.pending;
+    if (same && !force && Date.now() < existing.retryAfter) return Promise.resolve(false);
+    existing?.controller?.abort();
+    const entry = { command, cwd: this.vaultPath, models: same ? existing.models : null,
+      authRequired: Boolean(same && existing.authRequired), controller: new AbortController() };
+    this.providerModelDirectories.set(providerId, entry);
+    entry.pending = queryCliModels(providerId, command, entry.cwd, entry.controller.signal).then((models) => {
+      entry.failed = !models.length;
+      if (models.length) {
+        entry.authRequired = false;
+        entry.models = models;
+        entry.retryAfter = Date.now() + 5 * 60000;
+      }
+    }).catch((error) => {
+      entry.failed = true;
+      if (error.code === "AGY_SIGN_IN_REQUIRED") entry.authRequired = true;
+    }).then(() => {
+      entry.pending = null;
+      entry.controller = null;
+      entry.retryAfter ??= Date.now() + 60000;
+      return this.providerModelDirectories.get(providerId) === entry && !this.unloaded;
+    });
+    return entry.pending;
+  }
+
+  cancelModelQueries() {
+    for (const entry of this.providerModelDirectories?.values() || []) entry.controller?.abort();
+    this.providerModelDirectories?.clear();
+  }
+
+  async ensureProviderReady(providerId) {
+    if (providerId !== "antigravity") return;
+    const provider = this.getProvider(providerId);
+    if (!provider?.available) throw new Error("未检测到 Antigravity CLI 可执行文件");
+    await this.refreshProviderModels(providerId, provider.modelAuthRequired && !provider.modelLoading);
+    if (this.getProvider(providerId)?.modelAuthRequired) {
+      throw new Error("请先在终端运行 agy 并登录 Antigravity CLI，完成后回到侧边栏重试。");
+    }
   }
 
   getProvider(id) {
@@ -6126,13 +6610,13 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
         ? { compatibleHistory: cleanHistory(historyBeforeSend, providerId) }
         : {};
     }
-    if (!["reclaude", "claude", "gemini"].includes(providerId)) return {};
+    if (!PROVIDER_IDS.includes(providerId)) return {};
     if (!conversation) return { sessionId: this.settings.sessions[providerId] || null };
     const ownSessionId = conversation.providerThreadId || conversation.sessionId || null;
     if (conversation.parentConversationId && conversation.branchKind === "pending") {
       const parent = this.getConversations(providerId).find((item) => item.id === conversation.parentConversationId);
       const parentSessionId = parent && (parent.providerThreadId || parent.sessionId);
-      if (providerId !== "gemini" && parentSessionId && isCompleteConversationBranch(conversation, parent)) {
+      if (["claude", "reclaude"].includes(providerId) && parentSessionId && isCompleteConversationBranch(conversation, parent)) {
         return { sessionId: parentSessionId, forkSession: true };
       }
       conversation.branchKind = "compatible";
@@ -6141,7 +6625,7 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
       this.syncActiveConversationState(providerId);
       return { sessionId: null, compatibleHistory: cleanHistory(historyBeforeSend, providerId) };
     }
-    if (!ownSessionId && (conversation.branchKind === "compatible" || (providerId === "gemini" && historyBeforeSend.length))) {
+    if (!ownSessionId && (conversation.branchKind === "compatible" || (["gemini", "opencode", "antigravity"].includes(providerId) && historyBeforeSend.length))) {
       return { sessionId: null, compatibleHistory: cleanHistory(historyBeforeSend, providerId) };
     }
     return { sessionId: ownSessionId };
@@ -6150,7 +6634,7 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
   ensureActiveProvider() {
     const available = this.getAvailableProviders();
     const selected = available.find((provider) => provider.id === this.settings.activeProvider);
-    const id = selected ? selected.id : available[0] ? available[0].id : "codex";
+    const id = selected?.id || available[0]?.id || this.settings.activeProvider;
     this.settings.activeProvider = id;
     return id;
   }
@@ -6564,6 +7048,13 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
   buildFusionInvocation(providerId, model) {
     const provider = this.getProvider(providerId);
     if (!provider || !provider.available) throw new Error("所选 AI 工具不可用，请检查插件设置中的路径");
+    if (provider.buildFusionArgs) {
+      return { provider, command: provider.command(), args: provider.buildFusionArgs(model) };
+    }
+    if (providerId === "opencode") {
+      const args = openCodeArgs({ ...this.settings, allowEdits: false }, { model, sessionId: null });
+      return { provider, command: provider.command(), args };
+    }
     if (providerId === "gemini") {
       const args = geminiArgs({ ...this.settings, allowEdits: false }, { model, sessionId: null }, this.vaultPath);
       return { provider, command: provider.command(), args };
@@ -6586,10 +7077,11 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
     return new Promise((resolve, reject) => {
       const { provider, command, args } = this.buildFusionInvocation(providerId, model);
       const env = agentSpawnEnv(providerId);
-      const invocation = prepareSpawnInvocation(command, args, { env });
+      const spawnEnv = provider.buildEnv ? provider.buildEnv(env, false) : env;
+      const invocation = prepareSpawnInvocation(command, args, { env: spawnEnv });
       const child = spawn(invocation.command, invocation.args, {
         cwd: this.vaultPath,
-        env,
+        env: spawnEnv,
         shell: false,
         stdio: ["pipe", "pipe", "pipe"],
       });
@@ -6653,7 +7145,7 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
           reject(new Error("已取消"));
           return;
         }
-        if (providerId === "gemini") {
+        if (["gemini", "opencode", "antigravity"].includes(providerId)) {
           if (code !== 0 || sawError) {
             reject(new Error(`${provider.shortLabel} 运行失败：${cliFailureReason(providerId, code, stderrBuffer.trim())}`));
             return;
@@ -6678,7 +7170,7 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
         resolve(best);
       });
       child.stdin.on("error", () => {});
-      child.stdin.end(prompt);
+      child.stdin.end(provider.buildInput ? provider.buildInput(prompt) : prompt);
     });
   }
 
@@ -6748,6 +7240,14 @@ module.exports = class AgentWorkspacePlugin extends Plugin {
 
     let output;
     try {
+      if (plan.providerId === "antigravity") {
+        progress.setStatus("正在检查 Antigravity CLI 登录状态…");
+        await this.ensureProviderReady(plan.providerId);
+        if (progress.cancelled || this.unloaded) {
+          progress.finish();
+          return;
+        }
+      }
       output = await this.runFusionProvider(plan.providerId, plan.model, built.prompt, built.markers, (status) => progress.setStatus(status));
     } catch (error) {
       const cancelled = progress.cancelled;

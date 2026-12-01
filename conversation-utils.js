@@ -1,6 +1,6 @@
 const { cleanAttachments } = require("./attachment-utils");
 
-const PROVIDER_IDS = Object.freeze(["codex", "reclaude", "claude", "gemini"]);
+const PROVIDER_IDS = Object.freeze(["codex", "reclaude", "claude", "gemini", "opencode", "antigravity"]);
 const MAX_CONVERSATIONS_PER_PROVIDER = 80;
 const MAX_MESSAGES_PER_CONVERSATION = 120;
 const MESSAGE_STATUSES = new Set(["completed", "running", "interrupted", "failed"]);

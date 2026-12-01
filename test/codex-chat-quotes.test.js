@@ -40,6 +40,7 @@ function createView() {
   const plugin = {
     settings: { includeCurrentNote: false, models: { codex: "" }, maxContextChars: 2000 },
     ensureActiveProvider: () => "codex", getHistory: () => [], getProvider: () => provider,
+    getAvailableProviders() { return this.getProvider().available ? [provider] : []; },
     getActiveConversation: () => ({ id: "conversation-1" }),
     resolveImageAttachmentPaths: () => [], prepareCliConversationRun: () => ({}),
     getReferencedNotes: async () => [], saveConversation: async () => {},

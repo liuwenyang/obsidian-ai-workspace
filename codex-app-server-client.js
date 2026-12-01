@@ -44,7 +44,9 @@ function resolveNpmShimScript(shimPath, options = {}) {
   const readFileSync = options.readFileSync || fs.readFileSync;
   try {
     const source = readFileSync(shimPath, "utf8");
-    const match = source.match(/%dp0%[\\/]+([^"\r\n]+?\.(?:cjs|mjs|js))"/i);
+    const match = source.match(/^\s*"%dp0%[\\/]+(node_modules[\\/][^"\r\n]+?\.(?:exe|com))"\s+%\*\s*$/im) ||
+      source.match(/%dp0%[\\/]+([^"\r\n]+?\.(?:cjs|mjs|js))"/i) ||
+      source.match(/"%_prog%"\s+"%dp0%[\\/]+(node_modules[\\/]opencode-ai[\\/]bin[\\/]opencode)"\s+%\*/i);
     if (!match) return "";
     const base = pathApi.dirname(shimPath);
     const relativeScript = match[1].split(/[\\/]+/).join(pathApi.sep);
@@ -75,6 +77,31 @@ function prepareSpawnInvocation(command, args = [], options = {}) {
   // entry point with node.exe so stdio remains attached to app-server and no
   // command shell needs to parse user-controlled file paths.
   const scriptPath = resolveNpmShimScript(resolvedCommand, options);
+  // Current npm releases of Claude Code link the CLI directly to a native executable.
+  if (scriptPath && /\.(exe|com)$/i.test(scriptPath)) return { command: scriptPath, args: normalizedArgs };
+  if (scriptPath && /[\\/]opencode-ai[\\/]bin[\\/]opencode$/i.test(scriptPath)) {
+    // Its npm launcher spawns a second process. Launch the platform package
+    // directly so stopping the sidebar also stops the model request on Windows.
+    const env = options.env || process.env;
+    if (env.OPENCODE_BIN_PATH) {
+      const native = env.OPENCODE_BIN_PATH;
+      if (pathApi.isAbsolute(native) && /\.(exe|com)$/i.test(native) && existsSync(native)) {
+        return { command: native, args: normalizedArgs };
+      }
+      throw new Error("OpenCode 配置的 OPENCODE_BIN_PATH 不是可执行文件");
+    }
+    const arch = options.arch || process.arch;
+    const packageName = "opencode-windows-" + arch;
+    const packages = arch === "x64" ? [packageName + "-baseline", packageName] : [packageName];
+    const packageDir = pathApi.dirname(pathApi.dirname(scriptPath));
+    for (const name of packages) {
+      for (const modules of [pathApi.join(packageDir, "node_modules"), pathApi.dirname(packageDir)]) {
+        const native = pathApi.join(modules, name, "bin", "opencode.exe");
+        if (existsSync(native)) return { command: native, args: normalizedArgs };
+      }
+    }
+    throw new Error("OpenCode 的 Windows 平台程序未安装");
+  }
   const adjacentNode = pathApi.join(pathApi.dirname(resolvedCommand), "node.exe");
   const nodeCommand = existsSync(adjacentNode) ? adjacentNode : findSpawnableOnPath("node", options);
   if (scriptPath && nodeCommand && [".exe", ".com"].includes(pathApi.extname(nodeCommand).toLowerCase())) {

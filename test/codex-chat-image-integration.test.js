@@ -126,17 +126,22 @@ const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   const newArgs = codex.buildArgs([absoluteImage]);
   assert.deepStrictEqual(newArgs.slice(-3), ["--image", absoluteImage, "-"]);
   if (process.platform === "win32") {
-    const configuredBase = path.join(vaultRoot, "fake-npm", "codex");
+    const fs = require("fs");
+    const tempDir = fs.mkdtempSync(path.join(require("os").tmpdir(), "codex-shim-test-"));
+    const configuredBase = path.join(tempDir, "codex");
     const configuredCmd = `${configuredBase}.cmd`;
+    const script = path.join(tempDir, "codex.js");
     const originalCodexPath = plugin.settings.codexPath;
-    const originalCommandExistsSync = require("fs").existsSync;
-    plugin.settings.codexPath = configuredBase;
-    require("fs").existsSync = (candidate) => candidate === configuredCmd || originalCommandExistsSync(candidate);
     try {
+      fs.writeFileSync(script, "");
+      fs.writeFileSync(configuredCmd, '"%_prog%" "%dp0%\\codex.js" %*');
+      plugin.settings.codexPath = configuredBase;
       assert.strictEqual(plugin.getProviders().find((provider) => provider.id === "codex").command(), configuredCmd);
     } finally {
       plugin.settings.codexPath = originalCodexPath;
-      require("fs").existsSync = originalCommandExistsSync;
+      fs.rmSync(configuredCmd, { force: true });
+      fs.rmSync(script, { force: true });
+      fs.rmdirSync(tempDir);
     }
   }
   plugin.settings.sessions.codex = "00000000-0000-0000-0000-000000000001";

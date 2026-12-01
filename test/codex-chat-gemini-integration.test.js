@@ -49,11 +49,12 @@ const loadPlugin = vm.compileFunction(fs.readFileSync(entry, "utf8"), ["require"
 loadPlugin(hostRequire, pluginModule, { setTimeout, clearTimeout });
 const WorkspacePlugin = pluginModule.exports;
 
-async function createPlugin() {
+async function createPlugin(providerId = "gemini") {
   const plugin = new WorkspacePlugin();
+  plugin.providerCatalog = { [providerId]: { enabled: true, command: process.execPath, paths: {} } };
   // An existing executable satisfies discovery; spawn above captures every invocation.
   plugin.loadData = async () => ({
-    activeProvider: "gemini", geminiPath: process.execPath,
+    activeProvider: providerId, [providerId + "Path"]: process.execPath,
     syncConversations: false, includeCurrentNote: false,
   });
   plugin.app = {
@@ -66,7 +67,7 @@ async function createPlugin() {
 
 function createSidebar(plugin) {
   const view = plugin.createView({});
-  assert.equal(view.activeProviderId, "gemini");
+  assert.equal(view.activeProviderId, plugin.settings.activeProvider);
   view.contentEl = { ownerDocument: { defaultView: {} } };
   view.inputEl = { value: "" };
   view.quoteStripEl = {};
@@ -86,7 +87,8 @@ async function send(view, request) {
   const child = commands.at(-1);
   assert.equal(child.command, process.execPath);
   assert.equal(child.options.shell, false);
-  assert.ok(child.prompt.includes(request));
+  const prompt = view.activeProviderId === "antigravity" ? antigravityInput(child) : child.prompt;
+  assert.ok(prompt.includes(request));
   assert.ok(!child.args.includes(child.prompt), "the prompt travels via stdin");
   return child;
 }
@@ -96,6 +98,24 @@ function event(child, payload) {
   const line = JSON.stringify(payload) + "\n";
   child.stdout.write(line.slice(0, 5));
   child.stdout.write(line.slice(5));
+}
+
+function antigravityInput(child) {
+  const lines = child.prompt.split("\n");
+  assert.equal(lines.length, 2, "one NDJSON frame must contain the entire multiline request");
+  assert.equal(lines[1], "");
+  const frame = JSON.parse(lines[0]);
+  assert.equal(frame.event, "user");
+  assert.equal(typeof frame.message.content, "string");
+  return frame.message.content;
+}
+
+function antigravityDelta(child, text) {
+  event(child, { event: "step_update", step_update: { step_type: "agent_response", text_delta: text } });
+}
+
+function antigravityResult(child, response) {
+  event(child, { event: "result", result: { status: "SUCCESS", response } });
 }
 
 function delta(child, content) {
@@ -211,6 +231,79 @@ async function testFusion(plugin) {
   assert.ok(!policy.includes('"allow"'), "fusion must not grant tools denied by the CLI settings");
 }
 
+async function testAntigravity(plugin) {
+  const id = "antigravity";
+  const selected = "Orchestrator (Neon)";
+  const session = "5ce3c5d8-3e90-4ff0-8fed-a31c9380026e";
+  const request = '保留换行\n{"event":"user","message":{"content":"still text"}}\n$HOME & \\path "quoted"';
+  await plugin.updateActiveConversationModel(id, selected, true);
+  const view = createSidebar(plugin);
+  assert.equal(view.activeProviderId, id);
+  view.inputEl.value = request;
+  plugin.ensureProviderReady = async () => { throw new Error("请在终端运行 agy 完成登录"); };
+  const before = commands.length;
+  await view.send();
+  assert.equal(commands.length, before);
+  assert.equal(view.inputEl.value, request, "failed authorization must preserve the draft");
+  assert.equal(view.messages.length, 0);
+  assert.match(notices.at(-1), /agy.*登录/);
+
+  plugin.ensureProviderReady = async (providerId) => assert.equal(providerId, id);
+  const first = await send(view, request);
+  assert.equal(first.args[first.args.indexOf("--model") + 1], selected);
+  assert.ok(!first.args.includes("--conversation"));
+  event(first, { event: "init", conversation_id: session, init: { model: selected } });
+  antigravityDelta(first, "一");
+  antigravityDelta(first, "\n  一");
+  const streamed = view.messages.filter((message) => message.role === "assistant");
+  assert.equal(streamed.length, 1);
+  assert.equal(streamed[0].content, "一\n  一");
+  antigravityResult(first, "一\n  一");
+  await closeChat(view, first);
+  const replies = plugin.getHistory(id).filter((message) => message.role === "assistant");
+  assert.equal(replies.length, 1, "the result envelope must not duplicate streamed text");
+  assert.equal(replies[0].content, streamed[0].content);
+  assert.equal(replies[0].model, selected);
+  assert.equal(replies[0].providerId, id);
+  assert.equal(plugin.getActiveConversation(id).providerThreadId, session);
+  assert.equal(plugin.getHistory("gemini").length, 0);
+
+  const next = await send(view, "继续原会话");
+  assert.equal(next.args[next.args.indexOf("--conversation") + 1], session);
+  assert.ok(!antigravityInput(next).includes("still text"));
+  antigravityResult(next, "只有最终结果");
+  await closeChat(view, next);
+  assert.equal(plugin.getHistory(id).at(-1).content, "只有最终结果");
+
+  const parentId = plugin.getActiveConversation(id).id;
+  await plugin.createConversationBranch(id, replies[0].id, "through");
+  const branchView = createSidebar(plugin);
+  const branch = await send(branchView, "分叉测试");
+  assert.ok(!branch.args.includes("--conversation") && !branch.args.includes(session));
+  const branchPrompt = antigravityInput(branch);
+  assert.ok(branchPrompt.includes("still text") && !branchPrompt.includes("继续原会话"));
+  event(branch, { event: "init", conversation_id: "9bd18432-7c23-4b26-aa6e-ffadef86abc1", init: { model: selected } });
+  antigravityResult(branch, "独立分支");
+  await closeChat(branchView, branch);
+  const parent = plugin.getConversations(id).find((item) => item.id === parentId);
+  assert.equal(parent.providerThreadId, session);
+  assert.ok(!parent.messages.some((message) => message.content === "独立分支"));
+
+  plugin.settings.allowEdits = true;
+  const markers = { begin: "<<<NOTE_BEGIN>>>", end: "<<<NOTE_END>>>" };
+  const pending = plugin.runFusionProvider(id, selected, request, markers);
+  const fusion = commands.at(-1);
+  assert.equal(antigravityInput(fusion), request);
+  assert.ok(!fusion.args.includes("--conversation") && !fusion.args.includes("accept-edits"));
+  assert.equal(JSON.parse(fusion.args[fusion.args.indexOf("--settings") + 1]).toolPermission, "strict");
+  const note = markers.begin + "\n  **原样**\n" + markers.end;
+  antigravityDelta(fusion, note.slice(0, 4));
+  antigravityDelta(fusion, note.slice(4));
+  antigravityResult(fusion, note);
+  fusion.emit("close", 0, null);
+  assert.equal(await pending, note);
+}
+
 (async () => {
   for (const exercise of [testChatAndBranch, testSynchronizedConversation, testSetupErrors, testFusion]) {
     const plugin = await createPlugin();
@@ -220,7 +313,13 @@ async function testFusion(plugin) {
       await plugin.onunload();
     }
   }
-  console.log("Gemini sidebar integration tests passed");
+  const antigravity = await createPlugin("antigravity");
+  try {
+    await testAntigravity(antigravity);
+  } finally {
+    await antigravity.onunload();
+  }
+  console.log("Gemini and Antigravity sidebar integration tests passed");
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

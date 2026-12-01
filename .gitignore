@@ -2,6 +2,7 @@
 # paths, permissions, active selections, and Provider runtime identifiers.
 data.json
 data.json.*
+cli-providers.json
 
 # Local secrets and environment overrides.
 .env

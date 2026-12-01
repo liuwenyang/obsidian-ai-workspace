@@ -1,6 +1,6 @@
 # AI Workspace for Codex and Claude
 
-AI Workspace is a desktop-only Obsidian plugin for working with locally authenticated Codex, Claude Code, ReClaude, and Gemini CLIs through a native conversation interface.
+AI Workspace connects the Obsidian sidebar to locally installed Codex, Claude Code, ReClaude, Gemini CLI, OpenCode, and Antigravity CLI.
 
 This is an independent community project. It is not affiliated with or endorsed by Obsidian, OpenAI, Anthropic, or Google.
 
@@ -26,16 +26,42 @@ This is an independent community project. It is not affiliated with or endorsed 
   - [Claude Code](https://docs.anthropic.com/en/docs/claude-code)
   - ReClaude
   - [Gemini CLI](https://github.com/google-gemini/gemini-cli) (tested with 0.71.1)
+  - [OpenCode](https://opencode.ai) (tested with 1.1.65)
+  - [Antigravity CLI](https://antigravity.google/docs/cli/reference/) (`agy`)
 
 The plugin is desktop-only because it starts local subprocesses through Node.js APIs.
 
+### CLI and model discovery
+
+The first launch creates `cli-providers.json` in the installed plugin directory. Gemini CLI is disabled by default. The other five adapters, including Antigravity CLI, are enabled by default. The sidebar checks enabled commands against the local PATH and platform-specific installation paths. A working override in plugin settings takes precedence. If an override no longer exists, discovery continues with the other candidates.
+
+Edit a provider's `enabled`, `command`, `paths`, or fallback `models` in that file. Open the plugin settings and choose **重新检测** after editing or installing a CLI. The settings show the detected executable for each provider. Removing a provider from the catalog also hides it from the tool selector. Each entry uses its named adapter's calling convention and output format.
+
+| Selected CLI | Model list |
+| --- | --- |
+| Codex | The local Codex model cache |
+| Claude Code / ReClaude | The configured executable's SDK initialization response |
+| Gemini CLI | `gemini models list --output-format json` |
+| OpenCode | `opencode models` with model catalog downloads disabled |
+| Antigravity CLI | `agy models` for the signed-in Antigravity CLI account |
+
+The plugin starts model discovery when a provider is selected or the sidebar opens. It sends no chat prompt or note content for that query. The CLI may load its own installed plugins and contact services according to its configuration. Hover over the model selector to see its source. If a CLI cannot list models, the sidebar uses a previous result or the configured fallback. **CLI 默认** delegates model selection to the executable. A previously selected model missing from the current list is marked **已保存**.
+
 ### Using Gemini
 
+Google moved individual free and Google AI Pro/Ultra CLI access to Antigravity on June 18, 2026. For a personal Google account, follow the Antigravity steps below. Gemini CLI remains available for supported organizational Code Assist accounts and paid API credentials. [Google announcement](https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/)
+
 1. Install the CLI with `npm install -g @google/gemini-cli`. Open a terminal in your vault folder and run `gemini` to sign in and review the CLI's workspace trust prompt.
-2. Open AI Workspace and select **Gemini CLI** in the provider menu. If the command is outside Obsidian's search path, set **Gemini CLI 可执行文件** to its full path in the plugin settings.
+2. Set `providers.gemini.enabled` to `true` in `cli-providers.json`. In AI Workspace settings, choose **重新检测**, then select **Gemini CLI** in the sidebar. If the command is outside Obsidian's search path, set **Gemini CLI 可执行文件** to its full path in the plugin settings.
 3. Choose a model or keep the CLI default. Use the paperclip to choose whether to include the current note, then send your message.
 
 Gemini applies the sidebar's permission rules alongside its own tool policies. CLI 0.71.1 replaces the configured paths when a policy flag is supplied. If a managed installation already uses both user and admin policy paths, the sidebar reports the conflict before starting a request.
+
+### Using Antigravity
+
+1. Run `agy` in a terminal and complete its Google sign-in. Run `agy models` to check the model list for that account.
+2. Select **Antigravity CLI** in the sidebar. Choose **CLI 默认** to use the CLI's current default, or select a model returned by `agy models`.
+3. Send text, a selection, or note context. Read-only chat and knowledge fusion use strict tool approval. Writable chat requests the CLI's `accept-edits` mode. The headless chat input accepts text. If a restored draft contains an image, the sidebar keeps the draft and prompts you to remove the image before sending.
 
 ## Installation
 
@@ -54,7 +80,7 @@ After the plugin is accepted, install it from **Settings → Community plugins �
 
 ### Data sent to providers
 
-When you start a turn, the selected provider CLI may send your prompt, selected note context, attached images, compatible conversation history, and tool results to its configured remote service. Codex normally connects to OpenAI services, Claude Code to Anthropic or a user-configured compatible service, ReClaude to its configured service, and Gemini CLI to Google.
+When you start a turn, the selected provider CLI may send your prompt, selected note context, supported attachments, compatible conversation history, and tool results to its configured remote service. Codex normally connects to OpenAI services, Claude Code to Anthropic or a user-configured compatible service, ReClaude to its configured service, Gemini CLI and Antigravity CLI to Google, and OpenCode to the provider selected in its configuration.
 
 The plugin does not operate a proxy server and does not store provider API keys. Provider subprocesses use authentication already configured on the device.
 
@@ -64,11 +90,13 @@ The plugin starts the configured provider executable, which can be outside the V
 
 Read-only mode requests a read-only provider sandbox. Workspace-write mode allows the provider to modify files in the Vault workspace. Commands and file changes that require approval are shown in the conversation timeline. Provider CLIs are powerful local programs; review approvals and use read-only mode when write access is unnecessary.
 
+For OpenCode, read-only conversations receive the prompt and explicitly attached files with agent tools disabled. Writable conversations use the local OpenCode permissions. Automatic public session sharing is disabled for sidebar requests in both modes.
+
 ### Local storage and sync
 
 - Device-local settings, executable paths, conversation cache, and provider runtime identifiers are stored in the plugin's `data.json` through Obsidian's plugin data API.
 - Optional cross-device conversation records are stored as Markdown under `AI Workspace/Conversations/` in the Vault.
-- Gemini records use sync format 2. Devices with an older plugin skip those records. Existing Codex and Claude records continue to use format 1.
+- Gemini, OpenCode, and Antigravity records use sync format 2. Devices with an older plugin skip records for providers they do not recognize. Existing Codex and Claude records continue to use format 1.
 - Pasted or selected images are stored using Obsidian's configured attachment location inside the Vault. Conversation records retain Vault-relative attachment metadata rather than Base64 image data.
 - Provider CLIs may keep their own sessions and logs outside the Vault according to their configuration.
 
@@ -102,7 +130,7 @@ Knowledge fusion turns conversations into note content without retyping:
 - **多选** in the history modal fuses several conversations (or all branches of one root) into a single note.
 - Sources are a generic layer: the options panel lists every source and lets you add more (**添加会话…**, **添加笔记…**, **添加文件夹…**) or remove them, so daily exported chat logs from several days, several conversations and ordinary notes can be fused together into one note. The command **知识融合：从多个会话、笔记或文件夹融合…** starts with an empty list; right-clicking a folder offers the same for everything inside it.
 - The file menu (and the commands **知识融合：把当前笔记里的 AI 对话整理成知识笔记** / **知识融合：把侧栏当前对话融合到当前笔记**) either turns an exported chat log (`### 🧑 我` / `### 🤖 Codex` sections, frontmatter `type: ai-conversation`) into a structured knowledge note, or uses the clicked note as the target for the sidebar conversation. New knowledge notes get a small frontmatter block and a backlink in that day's `复盘.md` when the source was a daily export.
-- Every fusion runs as a separate read-only provider call (Codex, Claude, ReClaude, or Gemini, 10 minute timeout, cancellable), returns a full preview with a line diff, and is only written after you confirm. Frontmatter is never sent to the provider and is preserved verbatim, line endings are kept, and a note edited while the fusion ran is not overwritten.
+- Every fusion runs as a separate read-only provider call (10 minute timeout, cancellable), returns a full preview with a line diff, and is only written after you confirm. Frontmatter is never sent to the provider and is preserved verbatim, line endings are kept, and a note edited while the fusion ran is not overwritten.
 
 Knowledge fusion creates or edits knowledge notes; it is not a lossless transcript backup or an importer for `~/.claude/projects`. Keep original conversation archives when using it to summarize history. The separate **立即同步 AI Workspace 对话** command synchronizes this plugin's own conversations with `AI Workspace/Conversations/` without calling a model.
 

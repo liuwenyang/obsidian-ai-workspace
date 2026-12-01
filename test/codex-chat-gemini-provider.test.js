@@ -24,6 +24,11 @@ async function main() {
   process.env.GEMINI_CLI_HOME = directory;
   const plugin = new WorkspacePlugin();
   plugin.vaultPath = directory;
+  plugin.providerCatalogPath = path.join(directory, "cli-providers.json");
+  plugin.reloadProviderCatalog();
+  plugin.providerCatalog.gemini.enabled = true;
+  plugin.providerCatalog.gemini.command = path.join(directory, "missing");
+  plugin.providerCatalog.gemini.paths = {};
   plugin.settings = {
     geminiPath: path.join(directory, "missing.exe"), allowEdits: false,
     models: { gemini: "custom-model" }, sessions: { gemini: "active-session" },
@@ -95,6 +100,7 @@ async function main() {
     await plugin.onunload();
     if (previousHome === undefined) delete process.env.GEMINI_CLI_HOME;
     else process.env.GEMINI_CLI_HOME = previousHome;
+    fs.unlinkSync(plugin.providerCatalogPath);
     fs.rmdirSync(directory);
   }
   assert.ok(!fs.existsSync(readPolicy));
