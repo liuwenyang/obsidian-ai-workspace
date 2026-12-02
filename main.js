@@ -4448,6 +4448,9 @@ class AgentWorkspaceView extends ItemView {
       .filter(Boolean);
     const files = this.potentialImageFiles(itemFiles.length ? itemFiles : clipboard.files);
     if (!files.length) return;
+    // Spreadsheets may include both tab-separated text and an image of the cells.
+    // Let the textarea paste the text at the caret for a text-only provider.
+    if (this.provider()?.supportsImageAttachments === false && clipboard.getData("text/plain")) return;
     event.preventDefault();
     await this.importImageFiles(files);
   }

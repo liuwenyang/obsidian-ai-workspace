@@ -231,6 +231,42 @@ async function testFusion(plugin) {
   assert.ok(!policy.includes('"allow"'), "fusion must not grant tools denied by the CLI settings");
 }
 
+async function testComposerPaste(plugin) {
+  const view = createSidebar(plugin);
+  const preview = { name: "cells.png", type: "image/png" };
+  const table = "列一\t列二\n甲\t乙\n\t";
+  function clipboardEvent(text) {
+    const items = [{ kind: "file", type: preview.type, getAsFile: () => preview }];
+    if (text) items.push({ kind: "string", type: "text/plain" });
+    return {
+      clipboardData: { items, files: [preview], getData: (format) => format === "text/plain" ? text : "" },
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+    };
+  }
+
+  const mixed = clipboardEvent(table);
+  const previousNotices = notices.length;
+  await view.handleComposerPaste(mixed);
+  assert.equal(mixed.defaultPrevented, false, "let the textarea insert the original multiline TSV");
+  assert.equal(notices.length, previousNotices);
+  assert.deepEqual(view.draftAttachments, []);
+
+  const screenshot = clipboardEvent("");
+  await view.handleComposerPaste(screenshot);
+  assert.equal(screenshot.defaultPrevented, true);
+  assert.match(notices.at(-1), /只接受文本/);
+  assert.deepEqual(view.draftAttachments, []);
+
+  view.activeProviderId = "codex";
+  const attachment = { path: "attachments/cells.png" };
+  plugin.saveImageFile = async (file) => { assert.equal(file, preview); return attachment; };
+  const rich = clipboardEvent(table);
+  await view.handleComposerPaste(rich);
+  assert.equal(rich.defaultPrevented, true, "image-capable providers still import pasted images");
+  assert.deepEqual(view.draftAttachments, [attachment]);
+}
+
 async function testAntigravity(plugin) {
   const id = "antigravity";
   const selected = "Orchestrator (Neon)";
@@ -316,6 +352,7 @@ async function testAntigravity(plugin) {
   const antigravity = await createPlugin("antigravity");
   try {
     await testAntigravity(antigravity);
+    await testComposerPaste(antigravity);
   } finally {
     await antigravity.onunload();
   }
